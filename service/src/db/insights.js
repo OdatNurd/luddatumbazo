@@ -639,6 +639,31 @@ export async function dbPlayerStats(ctx, options = {}) {
          LIMIT 10
       `).bind(...scoped.params);
 
+  // Score history is only comparable inside one game, so it is built only when
+  // a game is in scope and at least one person was selected. The most recent
+  // 30 sessions are returned whole (every player) so the client can align each
+  // selected person to the same x-axis and leave a gap where that person was
+  // not at the table.
+  const scores = gameId !== undefined && players.keys.length > 0
+    ? ctx.env.DB.prepare(`
+        ${scoped.sql}
+        SELECT f.id AS sessionId,
+               f.sessionBegin,
+               p.userId,
+               p.guestId,
+               p.score
+          FROM flags AS f
+          JOIN SessionReportPlayer AS p ON p.sessionId = f.id
+         WHERE f.id IN (
+                 SELECT id
+                   FROM flags
+                  ORDER BY sessionBegin DESC, id DESC
+                  LIMIT 30
+               )
+         ORDER BY f.sessionBegin ASC, f.id ASC, p.id ASC
+      `).bind(...scoped.params)
+    : null;
+
   const learningFilters = buildSessionWhere({
     learning: 1,
     from,
@@ -657,6 +682,9 @@ export async function dbPlayerStats(ctx, options = {}) {
       `).bind(...learningFilters.params);
 
   const statements = [group, playerRows];
+  if (scores !== null) {
+    statements.push(scores);
+  }
   if (games !== null) {
     statements.push(games);
   }
@@ -667,8 +695,12 @@ export async function dbPlayerStats(ctx, options = {}) {
   const results = await ctx.env.DB.batch(statements);
   const groupRow = getDBResult('dbPlayerStats', 'group', results[0])[0] ?? {};
   const playerData = getDBResult('dbPlayerStats', 'players', results[1]);
+  let resultIndex = 2;
+  const scoreData = scores === null
+    ? []
+    : getDBResult('dbPlayerStats', 'scores', results[resultIndex++]);
   const gamesData = games !== null
-    ? getDBResult('dbPlayerStats', 'games', results[2])
+    ? getDBResult('dbPlayerStats', 'games', results[resultIndex++])
     : [];
   const learningExcluded = learning !== null
     ? Number(getDBResult('dbPlayerStats', 'learning', results.at(-1))[0]?.count ?? 0)
@@ -743,6 +775,7 @@ export async function dbPlayerStats(ctx, options = {}) {
       learningExcluded
     },
     players: people,
+    scoreSeries: scoreData.map(row => ({ ...row, score: Number(row.score ?? 0) })),
     games: gamesData.map(game => ({
       gameId: game.gameId,
       slug: game.slug,

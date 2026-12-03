@@ -5,7 +5,9 @@
  * individually so that nothing beyond this list ends up in the bundle.
  *
  * This is the authoritative inventory of the Web Awesome surface area the app
- * relies on. */
+ * eagerly relies on. Components that only one page needs are loaded on demand
+ * by that page instead (see $components/Chart.svelte) so the initial bundle
+ * does not carry them. */
 import '@awesome.me/webawesome-pro/dist/components/page/page.js';
 import '@awesome.me/webawesome-pro/dist/components/button/button.js';
 import '@awesome.me/webawesome-pro/dist/components/lightbox/lightbox.js';

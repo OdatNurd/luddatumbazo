@@ -13,6 +13,7 @@
   import LoadingState from '$components/LoadingState.svelte';
   import ErrorState from '$components/ErrorState.svelte';
   import EmptyState from '$components/EmptyState.svelte';
+  import PlayerCharts from '$components/PlayerCharts.svelte';
 
   // ---------------------------------------------------------------------------
   // Route state
@@ -282,6 +283,260 @@
     ? null
     : playerPlays.reduce((total, value) => total + value, 0) / playerPlays.length;
 
+  // ---------------------------------------------------------------------------
+  // Charts
+  // ---------------------------------------------------------------------------
+
+  /* The chart set follows the report's shape rather than a fixed layout:
+   *
+   *   - one person              wins and losses as a doughnut
+   *   - several people          wins and losses as stacked, comparable bars
+   *   - a game and no people    win rate per player
+   *   - a game and people       a score line per person, over the last 30 plays
+   *   - several decided seats   starting-player versus other-seat win rates
+   *
+   * Charts with nothing to say are left out (or explain the gap), which is why
+   * the panel can end up with a single chart and no tabs. */
+
+  const WIN_COLOR = 'var(--wa-color-green-60)';
+  const LOSS_COLOR = 'var(--wa-color-red-60)';
+
+  const chartName = person => person.name ?? person.key;
+
+  const recordChart = report => {
+    const people = report.players;
+
+    // A game report with no people ranks the whole table.
+    if (report.scope.game !== null && report.scope.players.length === 0) {
+      const ranked = people
+        .filter(person => person.decided > 0)
+        .sort((left, right) =>
+          (right.winPct - left.winPct) || (right.plays - left.plays)
+        )
+        .slice(0, 10);
+
+      if (ranked.length === 0) {
+        return {
+          empty: 'No decided multiplayer plays to chart for this game.'
+        };
+      }
+
+      return {
+        config: {
+          type: 'bar',
+          data: {
+            labels: ranked.map(chartName),
+            datasets: [{
+              label: 'Win rate',
+              data: ranked.map(person => person.winPct)
+            }]
+          },
+          options: {
+            indexAxis: 'y',
+            scales: {
+              x: { min: 0, max: 100, title: { display: true, text: 'Win %' } }
+            },
+            plugins: { legend: { display: false } }
+          }
+        },
+        caption: `Win rate across decided multiplayer plays, for the ${ranked.length} ${ranked.length === 1 ? 'player' : 'players'} with the best record. Ties are broken by plays.`
+      };
+    }
+
+    if (people.length === 1) {
+      const person = people[0];
+
+      if (person.decided === 0) {
+        return {
+          empty: 'No decided multiplayer plays for this person yet. Solo plays and games without a recorded winner are not charted.'
+        };
+      }
+
+      return {
+        config: {
+          type: 'doughnut',
+          data: {
+            labels: ['Wins', 'Losses'],
+            datasets: [{
+              label: chartName(person),
+              data: [person.wins, person.losses],
+              backgroundColor: [WIN_COLOR, LOSS_COLOR],
+              borderColor: [WIN_COLOR, LOSS_COLOR]
+            }]
+          },
+          options: {
+            cutout: '64%',
+            plugins: { legend: { display: true, position: 'bottom' } }
+          }
+        },
+        caption: `${number(person.wins)} wins and ${number(person.losses)} losses across ${number(person.decided)} decided multiplayer plays.`
+      };
+    }
+
+    const charted = people.filter(person => person.decided > 0);
+
+    if (charted.length === 0) {
+      return { empty: 'No decided multiplayer plays to compare yet.' };
+    }
+
+    return {
+      config: {
+        type: 'bar',
+        data: {
+          labels: charted.map(chartName),
+          datasets: [
+            {
+              label: 'Wins',
+              data: charted.map(person => person.wins),
+              backgroundColor: WIN_COLOR
+            },
+            {
+              label: 'Losses',
+              data: charted.map(person => person.losses),
+              backgroundColor: LOSS_COLOR
+            }
+          ]
+        },
+        options: {
+          indexAxis: 'y',
+          scales: {
+            x: { stacked: true, beginAtZero: true },
+            y: { stacked: true }
+          },
+          plugins: { legend: { display: true, position: 'bottom' } }
+        }
+      },
+      caption: 'Wins and losses per person. Ties count as a win for every winner, so these bars record results rather than partition sessions.'
+    };
+  };
+
+  const scoresChart = report => {
+    if (report.scope.game === null || report.scope.players.length === 0) {
+      return null;
+    }
+
+    const rows = report.scoreSeries ?? [];
+
+    if (rows.length === 0) {
+      return null;
+    }
+
+    // Rows arrive oldest first with one block per session, so a change of
+    // session id starts the next point on the x-axis. The person key is the
+    // same u:/g: form the report uses for each player.
+    const sessions = rows
+      .filter((row, index) => index === 0 || rows[index - 1].sessionId !== row.sessionId)
+      .map(row => ({ id: row.sessionId, begin: row.sessionBegin }));
+
+    const keyOf = row => `${row.userId !== null ? 'u' : 'g'}:${row.userId ?? row.guestId}`;
+    const scores = new Map(rows.map(row => [
+      `${keyOf(row)}:${row.sessionId}`,
+      row.score
+    ]));
+
+    const series = report.players.map(person => ({
+      person,
+      values: sessions.map(session => scores.get(`${person.key}:${session.id}`) ?? null)
+    }));
+
+    if (series.every(entry => entry.values.every(value => value === null || value === 0))) {
+      return {
+        empty: `No scores are recorded in these plays of ${report.scope.game.name}. Scores appear here once they are entered on a session report.`
+      };
+    }
+
+    const dates = sessions.map(session => DateTime.fromISO(session.begin));
+    const multiYear = new Set(dates.map(date => date.year)).size > 1;
+    const labels = dates.map(date => date.toLocaleString(
+      multiYear
+        ? { month: 'short', day: 'numeric', year: 'numeric' }
+        : { month: 'short', day: 'numeric' }
+    ));
+
+    return {
+      config: {
+        type: 'line',
+        data: {
+          labels,
+          datasets: series.map(entry => ({
+            label: chartName(entry.person),
+            data: entry.values
+          }))
+        },
+        options: {
+          scales: {
+            x: { ticks: { autoSkip: true, maxRotation: 0, maxTicksLimit: 8 } },
+            y: { title: { display: true, text: 'Score' } }
+          },
+          interaction: { mode: 'index', intersect: false },
+          plugins: { legend: { display: series.length > 1, position: 'bottom' } }
+        }
+      },
+      caption: `Scores from the last ${number(sessions.length)} ${sessions.length === 1 ? 'play' : 'plays'} of ${report.scope.game.name}${series.length > 1 ? '. A gap means that person was not in that session' : ''}.`
+    };
+  };
+
+  const seatsChart = report => {
+    if (report.scope.players.length === 0 || report.group.seatSessions === 0) {
+      return null;
+    }
+
+    const charted = report.players.filter(person =>
+      person.starts > 0 || person.nonStarts > 0
+    );
+
+    if (charted.length === 0) {
+      return null;
+    }
+
+    return {
+      config: {
+        type: 'bar',
+        data: {
+          labels: charted.map(chartName),
+          datasets: [
+            {
+              label: 'Starting player',
+              data: charted.map(person => person.starterWinPct)
+            },
+            {
+              label: 'Any other seat',
+              data: charted.map(person => person.nonStarterWinPct)
+            }
+          ]
+        },
+        options: {
+          scales: {
+            y: { min: 0, max: 100, title: { display: true, text: 'Win %' } }
+          },
+          plugins: { legend: { display: true, position: 'bottom' } }
+        }
+      },
+      caption: `Win rate as the starting player versus any other seat, across ${number(report.group.seatSessions)} decided ${report.group.seatSessions === 1 ? 'play' : 'plays'} with a recorded starter.`
+    };
+  };
+
+  const buildCharts = report => {
+    const charts = [];
+    const record = recordChart(report);
+    const scores = scoresChart(report);
+    const seats = seatsChart(report);
+
+    charts.push({ id: 'record', label: 'Record', ...record });
+
+    if (scores !== null) {
+      charts.push({ id: 'scores', label: 'Scores', ...scores });
+    }
+
+    if (seats !== null) {
+      charts.push({ id: 'seats', label: 'Seats', ...seats });
+    }
+
+    return charts;
+  };
+
+  $: charts = report === null ? [] : buildCharts(report);
+
   const warningText = warning => ({
     'undecided-sessions': `${number(warning.count)} multiplayer ${warning.count === 1 ? 'session had' : 'sessions had'} no winner and ${warning.count === 1 ? 'is' : 'are'} excluded from win rates.`,
     'solo-sessions': `${number(warning.count)} solo ${warning.count === 1 ? 'play counts' : 'plays count'} as plays, not wins.`,
@@ -449,6 +704,8 @@
         </SummaryGrid>
       </div>
 
+      <PlayerCharts {charts} />
+
       <div class="stats-columns">
         <Panel title="Player rankings" note={`${report.scope.game.name} · selected dates`} flush>
           <div class="table-wrap">
@@ -511,6 +768,8 @@
           <SummaryCard label="Learning" value={number(report.group.learningExcluded)} note="excluded" />
         </SummaryGrid>
       </div>
+
+      <PlayerCharts {charts} />
 
       <div class="stats-columns">
         <Panel title="Player comparison" note="Decided multiplayer games" flush>
