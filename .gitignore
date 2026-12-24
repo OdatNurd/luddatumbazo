@@ -21,3 +21,6 @@ dump/
 
 # In-process notes and scratch files
 todo/
+
+# Local exploration / scratch files (never tracked)
+exploration/

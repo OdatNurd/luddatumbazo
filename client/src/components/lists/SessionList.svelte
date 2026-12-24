@@ -236,6 +236,9 @@
                   </span>
                   <span class="open-card-meta">
                     <wa-badge variant="warning">In progress</wa-badge>
+                    {#if row.isPaused === true}
+                      <wa-badge variant="brand">Paused</wa-badge>
+                    {/if}
                     <span>Started {DateTime.fromISO(row.sessionBegin).toLocaleString(DateTime.DATETIME_SHORT)}</span>
                     {#if playerSummary(row) !== ''}
                       <span class="open-card-players" title={playerSummary(row)}>

@@ -272,5 +272,43 @@ export default Collection`Player Stats`({
       .eq($[0].wins, 0)
       .eq($[0].losses, 1)
       .eq($[0].nonStarts, 1);
+  },
+
+
+  /****************************************************************************/
+
+
+  "pause time": async ({ runScope: ctx }) => {
+    await execSQLFiles(ctx.env.DB, 'test/db/insights-setup.sql');
+
+    // s1 (60 min) loses 20 min of break; s2 (30 min) is fully paused; s3
+    // (20 min) has more break than wall time and clamps to 0.
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare(`UPDATE SessionReport SET pausedSeconds = 1200 WHERE id = 1`),
+      ctx.env.DB.prepare(`UPDATE SessionReport SET pausedSeconds = 1800 WHERE id = 2`),
+      ctx.env.DB.prepare(`UPDATE SessionReport SET pausedSeconds = 3600 WHERE id = 3`)
+    ]);
+
+    const report = await dbPlayerStats(ctx, {
+      players: people('u:1', 'u:2')
+    });
+
+    await $check`should subtract recorded break time from duration aggregates`
+      .value(report.group)
+      .isObject()
+      .eq($.minDurationMinutes, 0)
+      .eq($.avgDurationMinutes, 19.2)
+      .eq($.maxDurationMinutes, 40)
+      .eq($.invalidDurations, 1);
+
+    await $check`should not count a fully paused session as invalid data`
+      .value(report.warnings.find(warning => warning.code === 'invalid-durations').count)
+      .eq($, 1);
+
+    await $check`should subtract break time from per-game averages`
+      .value(report.games[0])
+      .isObject()
+      .eq($.slug, 'azul')
+      .eq($.avgDurationMinutes, 18);
   }
 });

@@ -1,6 +1,6 @@
 <script>
   import { tick } from 'svelte';
-  import { DateTime, Interval } from 'luxon';
+  import { DateTime, Duration } from 'luxon';
 
   import { api } from '$api';
   import { people } from '$stores/people';
@@ -60,6 +60,7 @@
     image: '',
     playType: 'cardboard',
     sessionBegin: DateTime.now().toFormat("yyyy-MM-dd'T'HH:mm"),
+    sessionBeginFull: null,
     sessionEnd: '',
     isLearning: false,
     title: '',
@@ -69,7 +70,9 @@
     newGuests: [],
     startingKey: null,
     playerIds: {},
-    results: {}
+    results: {},
+    pausedAt: null,
+    pausedSeconds: 0
   });
 
   let form = blankForm();
@@ -477,28 +480,102 @@
 
   // ---------------------------------------------------------------------------
 
+  // Format a millisecond span with the compact Luxon wording the dialog has
+  // always used, without trailing zero units.
+  const formatSpan = millis => {
+    const wholeSeconds = Math.floor(Math.max(0, millis) / 1000);
+    let duration = Duration.fromMillis(wholeSeconds * 1000);
+    if (duration.as('minutes') > 60) {
+      duration = duration.shiftTo('hours', 'minutes', 'seconds');
+    }
+    else {
+      duration = duration.shiftTo('minutes', 'seconds');
+    }
+
+    const units = Object.fromEntries(
+      Object.entries(duration.toObject()).filter(([, value]) => value !== 0)
+    );
+
+    if (Object.keys(units).length === 0) {
+      return '0 min';
+    }
+
+    return Duration.fromObject(units).toHuman({ unitDisplay: 'short' });
+  };
+
+  // The datetime-local inputs keep only whole minutes, so the edit form drops
+  // the stored start time's seconds even though an update does not send the
+  // start time. Keep the full stored start for the duration preview so it
+  // matches the saved duration.
+  $: previewBegin = form.sessionBeginFull ?? DateTime.fromISO(form.sessionBegin);
+
+  // The parsed pause state for the edit preview: recorded break seconds, the
+  // active pause finalized at the entered end time when there is one, and the
+  // pause start time for the "Paused since" note.
+  $: pausePreview = (() => {
+    const recorded = Math.max(0, Number(form.pausedSeconds ?? 0) || 0);
+    let active = 0;
+    let pausedAtText = null;
+
+    if (form.pausedAt !== null && form.pausedAt !== undefined && form.pausedAt !== '') {
+      const pausedAt = DateTime.isDateTime(form.pausedAt)
+        ? form.pausedAt
+        : DateTime.fromISO(form.pausedAt);
+
+      if (pausedAt.isValid === true) {
+        pausedAtText = pausedAt.toLocaleString(DateTime.TIME_SIMPLE);
+
+        if (form.sessionBegin !== '' && form.sessionEnd !== '') {
+          const begin = previewBegin;
+          const end = DateTime.fromISO(form.sessionEnd);
+
+          if (begin.isValid === true && end.isValid === true && end > begin) {
+            active = Math.max(0,
+              Math.floor((end.toMillis() - pausedAt.toMillis()) / 1000));
+          }
+        }
+      }
+    }
+
+    return { recorded, active, total: recorded + active, pausedAtText };
+  })();
+
   // The session duration, computed live from the two date fields. It is only
   // listed when the session has an end that is after its beginning; without an
   // end date the session is still running and there is no length to show.
-  $: durationText = (() => {
+  //
+  // The preview subtracts the report's recorded break total and, while the
+  // session is paused, the active pause finalized at the entered end time. That
+  // matches the net duration the server stores when the dialog is saved. The
+  // same parsed span decides the warning when break time covers it all, so the
+  // shown duration and the warning cannot disagree.
+  $: durationPreview = (() => {
     if (form.sessionBegin === '' || form.sessionEnd === '') {
-      return null;
+      return { text: null, covered: false };
     }
 
-    const begin = DateTime.fromISO(form.sessionBegin);
+    const begin = previewBegin;
     const end = DateTime.fromISO(form.sessionEnd);
 
     if (begin.isValid === false || end.isValid === false || end <= begin) {
-      return null;
+      return { text: null, covered: false };
     }
 
-    let duration = Interval.fromDateTimes(begin, end).toDuration(['minutes']);
-    if (duration.minutes > 60) {
-      duration = duration.shiftTo('hours', 'minutes');
-    }
+    const spanMillis = end.toMillis() - begin.toMillis();
+    const breakMillis = pausePreview.total * 1000;
 
-    return duration.toHuman({ unitDisplay: 'short' });
+    return {
+      text: formatSpan(Math.max(0, spanMillis - breakMillis)),
+      covered: breakMillis > 0 && breakMillis >= spanMillis
+    };
   })();
+
+  // Show the break time in the dialog so edits are made with the pause total
+  // in view. While the session is paused and an end is entered, the break
+  // includes the active pause finalized at that end, matching the preview.
+  $: breakText = pausePreview.total > 0
+    ? formatSpan(pausePreview.total * 1000)
+    : null;
 
   // ---------------------------------------------------------------------------
 
@@ -520,10 +597,18 @@
     next.image = record.imagePath ?? '';
     next.playType = record.playType ?? 'cardboard';
     next.sessionBegin = toLocalInput(record.sessionBegin);
+    next.sessionBeginFull = DateTime.isDateTime(record.sessionBegin)
+      ? record.sessionBegin
+      : DateTime.fromISO(record.sessionBegin ?? '');
+    if (next.sessionBeginFull.isValid === false) {
+      next.sessionBeginFull = null;
+    }
     next.sessionEnd = toLocalInput(record.sessionEnd);
     next.isLearning = record.isLearning === true;
     next.title = record.title ?? '';
     next.content = record.content ?? '';
+    next.pausedAt = record.pausedAt ?? null;
+    next.pausedSeconds = Number(record.pausedSeconds ?? 0) || 0;
 
     for (const player of (record.players ?? [])) {
       const isUser = Boolean(player.isUser);
@@ -899,10 +984,23 @@
              end date makes it computable; the line is always reserved so that
              the rest of the form does not jump around while typing. -->
         <div class="duration-line">
-          {#if durationText !== null}
-            <wa-tag variant="brand">Duration: {durationText}</wa-tag>
+          {#if durationPreview.text !== null}
+            <wa-tag variant="brand">Duration: {durationPreview.text}</wa-tag>
+          {/if}
+          {#if breakText !== null}
+            <wa-tag variant="neutral">Break: {breakText}</wa-tag>
+          {/if}
+          {#if pausePreview.pausedAtText !== null}
+            <span class="duration-paused">Paused since {pausePreview.pausedAtText}</span>
           {/if}
         </div>
+
+        {#if durationPreview.covered}
+          <wa-callout variant="warning" class="duration-warning">
+            Break time covers the session span, so the duration is 0 min.
+            Check the end time or the break before saving.
+          </wa-callout>
+        {/if}
 
         <div class="date-note">
           A session with no end date is treated as ongoing. Entering an end
@@ -1282,6 +1380,13 @@
     min-height: 24px;
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .duration-paused {
+    color: var(--wa-color-text-quiet);
+    font-size: var(--wa-font-size-s);
   }
 
   /* The informative notes use the same small, secondary text as the field

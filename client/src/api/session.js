@@ -132,6 +132,20 @@ async function sessionUpdate(sessionId, update) {
 /******************************************************************************/
 
 
+/* Pause or resume an open session report. The server records pause time and
+ * returns the refreshed report details. */
+async function sessionPause(sessionId) {
+  return raw.post(`/session/pause/${sessionId}`);
+}
+
+async function sessionResume(sessionId) {
+  return raw.post(`/session/resume/${sessionId}`);
+}
+
+
+/******************************************************************************/
+
+
 /* Export a composed object that collects the related API's together into a
  * single object based on the operations. */
 export const session = {
@@ -141,6 +155,8 @@ export const session = {
   details: sessionDetails,
   add: sessionAdd,
   update: sessionUpdate,
+  pause: sessionPause,
+  resume: sessionResume,
 }
 
 

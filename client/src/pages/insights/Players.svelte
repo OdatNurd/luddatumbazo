@@ -753,7 +753,7 @@
             <strong>{minutes(report.group.avgDurationMinutes)}</strong> average ·
             {minutes(report.group.minDurationMinutes)}–{minutes(report.group.maxDurationMinutes)}
           </p>
-          <p class="range-note">Duration uses session start and end. Sessions that ended at or before they started are ignored.</p>
+          <p class="range-note">Duration uses session start and end minus recorded break time. Sessions that ended at or before they started are ignored.</p>
         </div>
       </div>
     {:else}

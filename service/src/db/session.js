@@ -18,6 +18,22 @@ import { imgMapAssetListURLs, imgGetAssetURL } from '#lib/image';
 const int = val => val === true ? 1 : 0;
 
 
+// SQL expression converting an ISO timestamp expression to integer UTC epoch
+// milliseconds. Using the seconds and fractional-seconds parts separately keeps
+// the pause arithmetic exact and matches the server-side truncation rule.
+const sqlEpochMillis = expr => `(
+  CAST(strftime('%s', ${expr}) AS INTEGER) * 1000
+  + CAST(substr(strftime('%f', ${expr}), 4, 3) AS INTEGER)
+)`;
+
+
+// Whole elapsed seconds between an end expression and a stored pause start,
+// clamped at zero and truncated toward zero the same way as resume/close.
+const sqlPauseSeconds = (endExpr, pauseExpr) => `MAX(0,
+  CAST((${sqlEpochMillis(endExpr)} - ${sqlEpochMillis(pauseExpr)}) AS INTEGER) / 1000
+)`;
+
+
 /******************************************************************************/
 
 
@@ -187,9 +203,13 @@ function reshapeSessionInput(sessionId, sessionData) {
   sessionData.players = [...sessionData.players.users, ...sessionData.players.guests];
 
   // Add the state that the details response always carries. The creator is the
-  // reporter, so can always edit the report they just made.
+  // reporter, so can always edit the report they just made. New reports start
+  // with no pause state, matching the database defaults.
   sessionData.isOpen = sessionData.sessionEnd === null;
   sessionData.canEdit = true;
+  sessionData.pausedAt = null;
+  sessionData.pausedSeconds = 0;
+  sessionData.isPaused = false;
 
   return sessionData;
 }
@@ -502,12 +522,34 @@ export async function dbSessionUpdate(ctx, sessionId, updateData, actorId) {
   }
 
   // Prepare the batch of statements that will perform the update.
+  //
+  // Pause state handling in this same update (all CASE expressions see the old
+  // row values):
+  // - a closed session never carries an active pause; closing while paused
+  //   finalizes the active pause at the chosen end time and clears pausedAt;
+  // - reopening a closed session clears pausedAt but keeps the accumulated
+  //   pausedSeconds (pausedAt is already null by invariant);
+  // - an edit that leaves an already-open session open keeps an active pause,
+  //   including one that sends sessionEnd: null (the edit dialog always sends
+  //   the blank end field for an open report).
   const update = await ctx.env.DB.batch([
     ctx.env.DB.prepare(`
       UPDATE SessionReport
-         SET isLearning = ?2, sessionEnd = ?3
+         SET isLearning = ?2,
+             sessionEnd = ?3,
+             pausedAt = CASE
+               WHEN ?3 IS NOT NULL OR sessionEnd IS NOT NULL
+                 THEN NULL
+               ELSE pausedAt
+             END,
+             pausedSeconds = CASE
+               WHEN sessionEnd IS NULL AND ?3 IS NOT NULL AND pausedAt IS NOT NULL
+                 THEN COALESCE(pausedSeconds, 0) + ${sqlPauseSeconds('?3', 'pausedAt')}
+               ELSE pausedSeconds
+             END
        WHERE id = ?1
-    `).bind(newSessionData.sessionId, int(newSessionData.isLearning), newSessionData.sessionEnd),
+    `).bind(newSessionData.sessionId, int(newSessionData.isLearning),
+            newSessionData.sessionEnd),
 
     ctx.env.DB.prepare(`
       UPDATE SessionReportDetails
@@ -522,6 +564,55 @@ export async function dbSessionUpdate(ctx, sessionId, updateData, actorId) {
   // Reload after the write so the response reflects the final state (including
   // whether this user can still edit, which changes when they close an open
   // session they do not own).
+  return dbSessionDetails(ctx, sessionId, actorId);
+}
+
+
+/******************************************************************************/
+
+
+/* Pause an open session.
+ *
+ * Pause records the current server time in pausedAt. The atomic guard makes a
+ * repeat call (double click or second tab) a no-op that leaves the original
+ * pause start untouched. A closed session is not changed; the route turns this
+ * into a conflict response, while the guard here prevents any write racing a
+ * close. Returns refreshed details, or null when the session does not exist. */
+export async function dbSessionPause(ctx, sessionId, actorId) {
+  const result = await ctx.env.DB.prepare(`
+    UPDATE SessionReport
+       SET pausedAt = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+     WHERE id = ?1
+       AND sessionEnd IS NULL
+       AND pausedAt IS NULL
+  `).bind(sessionId).run();
+  getDBResult('dbSessionPause', 'pause_session', result);
+
+  return dbSessionDetails(ctx, sessionId, actorId);
+}
+
+
+/******************************************************************************/
+
+
+/* Resume a paused open session.
+ *
+ * Resume adds the active pause (truncated to whole seconds and clamped at
+ * zero) to pausedSeconds and clears pausedAt in one atomic update. The guard
+ * makes a repeat call a no-op so the same pause cannot be counted twice. A
+ * closed session is not changed. Returns refreshed details, or null when the
+ * session does not exist. */
+export async function dbSessionResume(ctx, sessionId, actorId) {
+  const result = await ctx.env.DB.prepare(`
+    UPDATE SessionReport
+       SET pausedSeconds = COALESCE(pausedSeconds, 0) + ${sqlPauseSeconds("'now'", 'pausedAt')},
+           pausedAt = NULL
+     WHERE id = ?1
+       AND sessionEnd IS NULL
+       AND pausedAt IS NOT NULL
+  `).bind(sessionId).run();
+  getDBResult('dbSessionResume', 'resume_session', result);
+
   return dbSessionDetails(ctx, sessionId, actorId);
 }
 
@@ -745,6 +836,9 @@ export async function dbSessionList(ctx, options = {}, legacyReverse = false) {
            D.imagePath,
            A.sessionBegin,
            A.sessionEnd,
+           A.pausedAt,
+           A.pausedSeconds,
+           A.pausedAt IS NOT NULL AS isPaused,
            EXISTS (
              SELECT 1
                FROM SessionReportPlayer AS HP
@@ -838,6 +932,8 @@ export async function dbSessionDetails(ctx, sessionId, actorId) {
            R.displayName as reporterName,
            A.sessionBegin,
            A.sessionEnd,
+           A.pausedAt,
+           A.pausedSeconds,
            A.isLearning,
            C.content
       FROM SessionReport as A, GameName as B, SessionReportDetails as C, Game as D
@@ -901,10 +997,12 @@ export async function dbSessionDetails(ctx, sessionId, actorId) {
   sessionData.expansions = imgMapAssetListURLs(ctx, expansions, 'imagePath', 'thumbnail');
   sessionData.players = players;
 
-  // Report the open state and whether the current user may edit this report.
-  // An open session can be edited by any user who is a player; a closed one
-  // only by its reporter. Guests can never authenticate, so are not eligible.
+  // Report the open state, whether an active pause is running, and whether the
+  // current user may edit this report. An open session can be edited by any
+  // user who is a player; a closed one only by its reporter. Guests can never
+  // authenticate, so are not eligible.
   sessionData.isOpen = sessionData.sessionEnd === null;
+  sessionData.isPaused = sessionData.pausedAt !== null;
   const actor = Number(actorId);
   sessionData.canEdit = Number.isInteger(actor) && (
     Number(sessionData.loggingPlayerId) === actor ||

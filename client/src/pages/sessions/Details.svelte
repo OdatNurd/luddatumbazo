@@ -84,6 +84,17 @@
 
   const plural = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`;
 
+  // Format recorded break seconds for the duration note. Whole minutes reuse
+  // the same compact wording as the session duration; short breaks stay in
+  // seconds so a real pause is never shown as "less than a minute".
+  const formatBreakDuration = seconds => {
+    if (seconds < 60) {
+      return `${seconds} sec`;
+    }
+
+    return formatDuration(Math.round(seconds / 60));
+  };
+
   // The compact user/guest split shown below the player count.
   const playerBreakdown = players => {
     if (players.length === 0) {
@@ -113,16 +124,27 @@
     const winners = players.filter(player => player.isWinner === true);
     const beginTime = result.sessionBegin.toLocaleString(DateTime.TIME_SIMPLE);
     const endTime = result.sessionEnd?.toLocaleString(DateTime.TIME_SIMPLE) ?? null;
+    const pausedTime = result.pausedAtDateTime?.toLocaleString(DateTime.TIME_SIMPLE) ?? null;
+    const spanNote = endTime === null ? beginTime : `${beginTime} – ${endTime}`;
+    const breakNote = result.pausedSeconds > 0
+      ? `${formatBreakDuration(result.pausedSeconds)} break`
+      : null;
+    const closedNote = breakNote === null ? spanNote : `${spanNote} · ${breakNote}`;
 
     return {
       playedLabel:  result.isOpen ? 'Started' : 'Played',
       dateText:     result.sessionBegin.toLocaleString(DateTime.DATE_MED_WITH_WEEKDAY),
       timeText:     beginTime,
       endTimeText:  endTime,
-      durationText: result.isOpen ? 'In progress' : formatDuration(result.sessionDurationMinutes),
+      pausedTimeText: pausedTime,
+      durationText: result.isOpen
+        ? (result.isPaused === true ? 'Paused' : 'In progress')
+        : formatDuration(result.sessionDurationMinutes),
       durationNote: result.isOpen
-        ? 'No end time yet'
-        : (endTime === null ? beginTime : `${beginTime} – ${endTime}`),
+        ? (result.isPaused === true
+          ? (pausedTime === null ? 'Paused' : `Paused at ${pausedTime}`)
+          : 'No end time yet')
+        : closedNote,
       playerCount:  players.length,
       playerNote:   playerBreakdown(players),
       winnerText:   winners.length > 0
@@ -147,14 +169,24 @@
     // handling. An open session has no end, so it has no duration either.
     const begin = DateTime.fromISO(result.sessionBegin);
     const end   = result.sessionEnd === null ? null : DateTime.fromISO(result.sessionEnd);
+    const pausedSeconds = Number(result.pausedSeconds ?? 0);
+    const pausedAt = result.pausedAt ?? null;
 
-    // Store whole minutes; the summary formatter never shows the fractional
-    // minutes that Luxon's Duration produced in the old display.
     result.sessionBegin = begin
     result.sessionEnd = end
+    result.pausedSeconds = pausedSeconds
+    result.pausedAt = pausedAt
+    result.isPaused = pausedAt !== null
+    result.pausedAtDateTime = pausedAt === null ? null : DateTime.fromISO(pausedAt)
+
+    // Store whole minutes of net duration: wall-clock time minus the recorded
+    // break total, clamped at zero. The summary formatter never shows the
+    // fractional minutes that Luxon's Duration produced in the old display.
     result.sessionDurationMinutes = end === null
       ? null
-      : Math.max(0, Math.round(end.diff(begin, 'minutes').minutes));
+      : Math.max(0, Math.round(
+          Math.max(0, end.diff(begin, 'seconds').seconds - pausedSeconds) / 60
+        ));
     result.summary = buildSummary(result);
 
     return result;
@@ -186,6 +218,42 @@
       reload();
     }
   };
+
+  // Pause/resume actions. The server owns the timestamps; the page just sends
+  // the action and reloads the report so the banner, summary and edit dialog
+  // all reflect the stored state. A failed request is shown above the report.
+  let actionBusy = false;
+  let actionError = null;
+
+  const runAction = async (action, fallback) => {
+    if (actionBusy === true) {
+      return;
+    }
+
+    actionBusy = true;
+    actionError = null;
+
+    try {
+      await action();
+      reload();
+    }
+    catch (error) {
+      actionError = error.message ?? fallback;
+    }
+    finally {
+      actionBusy = false;
+    }
+  };
+
+  const pauseSession = () => runAction(
+    () => api.session.pause(routeInfo.params.id),
+    'Unable to pause the session.'
+  );
+
+  const resumeSession = () => runAction(
+    () => api.session.resume(routeInfo.params.id),
+    'Unable to resume the session.'
+  );
 
   // The columns of the players grid; the flag and trophy glyph columns mark the
   // starting player and the winner of the session. The raw user id is not
@@ -304,8 +372,12 @@
 
   <svelte:fragment slot="badges">
     {#if loaded !== null}
-      <wa-badge variant={loaded.isOpen ? 'warning' : 'neutral'}>
-        {loaded.isOpen ? 'In progress' : 'Closed'}
+      <wa-badge variant={loaded.isOpen
+        ? (loaded.isPaused === true ? 'brand' : 'warning')
+        : 'neutral'}>
+        {loaded.isOpen
+          ? (loaded.isPaused === true ? 'Paused' : 'In progress')
+          : 'Closed'}
       </wa-badge>
 
       {#if loaded.isLearning}
@@ -318,6 +390,15 @@
 
   <svelte:fragment slot="actions">
     {#if loaded?.canEdit === true}
+      {#if loaded.isOpen === true && loaded.isPaused !== true}
+        <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+        <wa-button appearance="filled" variant="brand"
+                   loading={actionBusy} disabled={actionBusy}
+                   on:click={pauseSession}>
+          Pause Session
+        </wa-button>
+      {/if}
+
       {#if loaded.isOpen === true}
         <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
         <wa-button appearance="filled" variant="brand" on:click={finishReport}>
@@ -334,6 +415,31 @@
 
 <LoadZone source={detailsSource} onretry={reload} let:result>
   <div class="stack">
+    {#if actionError !== null}
+      <wa-callout variant="danger">{actionError}</wa-callout>
+    {/if}
+
+    {#if result.isOpen === true && result.isPaused === true}
+      <wa-callout variant="warning" class="pause-banner">
+        <div class="pause-banner-body">
+          <span>
+            Paused{result.pausedAtDateTime === null
+              ? ''
+              : ` at ${result.pausedAtDateTime.toLocaleString(DateTime.TIME_SIMPLE)}`}.
+            Break time does not count toward the session length.
+          </span>
+          {#if result.canEdit === true}
+            <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+            <wa-button size="s" appearance="filled" variant="brand"
+                       loading={actionBusy} disabled={actionBusy}
+                       on:click={resumeSession}>
+              Resume Session
+            </wa-button>
+          {/if}
+        </div>
+      </wa-callout>
+    {/if}
+
     <SummaryGrid spaced={false}>
       <SummaryCard label={result.summary.playedLabel}
                    value={result.summary.dateText}
@@ -403,6 +509,15 @@
 
   .report-copy {
     max-width: 80ch;
+  }
+
+  .pause-banner-body {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    width: 100%;
   }
 
   @media (max-width: 720px) {

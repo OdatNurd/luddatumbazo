@@ -113,7 +113,11 @@ function buildScopedCte(options) {
                CASE
                  WHEN s.sessionEnd IS NOT NULL
                   AND julianday(s.sessionEnd) > julianday(s.sessionBegin)
-                 THEN (julianday(s.sessionEnd) - julianday(s.sessionBegin)) * 1440
+                 THEN MAX(
+                   0,
+                   (julianday(s.sessionEnd) - julianday(s.sessionBegin)) * 1440
+                     - (COALESCE(s.pausedSeconds, 0) / 60.0)
+                 )
                END AS minutes
           FROM SessionReport AS s
          WHERE ${where}

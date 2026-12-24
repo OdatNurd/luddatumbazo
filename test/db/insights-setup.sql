@@ -68,7 +68,9 @@ CREATE TABLE SessionReport (
     loggingPlayerId INTEGER,
     sessionBegin TIME NOT NULL,
     sessionEnd TIME DEFAULT(NULL),
-    isLearning INTEGER DEFAULT(false)
+    isLearning INTEGER DEFAULT(false),
+    pausedAt TIME DEFAULT(NULL),
+    pausedSeconds INTEGER NOT NULL DEFAULT 0
 );
 
 

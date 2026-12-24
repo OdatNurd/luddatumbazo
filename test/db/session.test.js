@@ -1,7 +1,10 @@
 import { Collection, $check, $ } from "@axel669/aegis";
 import { execSQLFiles } from "@odatnurd/d1-query/aegis";
 
-import { dbSessionList, dbSessionStatus } from '#db/session';
+import {
+  dbSessionDetails, dbSessionList, dbSessionPause, dbSessionResume,
+  dbSessionStatus, dbSessionUpdate
+} from '#db/session';
 
 
 /******************************************************************************/
@@ -11,7 +14,7 @@ import { dbSessionList, dbSessionStatus } from '#db/session';
  * is personalization, but the wrong player join would make the menu shortcut
  * appear for the wrong people. These checks use a real local D1 database so
  * the joins and distinct-session behavior are exercised together. */
-export default Collection`Session Status and List Filters`({
+export default Collection`Session Status, List Filters, and Pause`({
   "dbSessionStatus": async ({ runScope: ctx }) => {
     // Load only the tables these counts exercise. The full bootstrap schema
     // contains multi-line triggers that the lightweight test SQL splitter does
@@ -336,6 +339,183 @@ export default Collection`Session Status and List Filters`({
         .find(row => row.id === 107)
         .playerNames)
       .eq($, 'User One, User Two');
+  },
+
+
+  /****************************************************************************/
+
+
+  "pause lifecycle": async ({ runScope: ctx }) => {
+    await execSQLFiles(ctx.env.DB, 'test/db/setup.sql');
+
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare(`
+        INSERT INTO User
+          (id, externalId, firstName, lastName, displayName, emailAddress)
+             VALUES (1, 'user-1', 'One', 'User', 'User One', 'one@example.com')
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO Game (id, slug, description, publishedIn)
+             VALUES (100, 'test-game', 'A game for session pause tests', 2026)
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO GameName (id, gameId, name, isPrimary)
+             VALUES (100, 100, 'Test Game', 1)
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO SessionReport
+          (id, gameId, gameName, playType, loggingPlayerId, sessionBegin, sessionEnd)
+             VALUES (101, 100, 100, 'cardboard', 1, '2026-01-01T10:00:00.000Z', NULL),
+                    (102, 100, 100, 'cardboard', 1, '2026-01-01T10:00:00.000Z', '2026-01-01T11:00:00.000Z')
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO SessionReportDetails (sessionId, title, content)
+             VALUES (101, 'Open report', ''),
+                    (102, 'Closed report', '')
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO SessionReportPlayer (sessionId, userId, guestId, isReporter)
+             VALUES (101, 1, NULL, 1),
+                    (102, 1, NULL, 1)
+      `)
+    ]);
+
+    const initial = await dbSessionDetails(ctx, 101, 1);
+    await $check`should expose default pause fields on details`
+      .value(initial)
+      .isObject()
+      .eq($.isOpen, true)
+      .eq($.isPaused, false)
+      .eq($.pausedAt, null)
+      .eq($.pausedSeconds, 0);
+
+    const paused = await dbSessionPause(ctx, 101, 1);
+    await $check`should store a server pause time on an open session`
+      .value(paused)
+      .isObject()
+      .eq($.isPaused, true)
+      .eq($.pausedSeconds, 0);
+
+    await $check`should set a pause start timestamp`
+      .value(paused.pausedAt !== null)
+      .eq($, true);
+
+    const pausedAgain = await dbSessionPause(ctx, 101, 1);
+    await $check`should keep the original pause time when paused twice`
+      .value(pausedAgain.pausedAt)
+      .eq($, paused.pausedAt);
+
+    const resumed = await dbSessionResume(ctx, 101, 1);
+    await $check`should clear the active pause on resume`
+      .value(resumed)
+      .isObject()
+      .eq($.isPaused, false)
+      .eq($.pausedAt, null);
+
+    const resumedAgain = await dbSessionResume(ctx, 101, 1);
+    await $check`should not count the same pause twice when resumed twice`
+      .value(resumedAgain.pausedSeconds)
+      .eq($, resumed.pausedSeconds);
+
+    // Use a fixed pause start to check finalizing an active pause on close.
+    await ctx.env.DB.prepare(`
+      UPDATE SessionReport
+         SET pausedAt = '2026-01-01T10:20:00.000Z', pausedSeconds = 60
+       WHERE id = 101
+    `).run();
+
+    const closed = await dbSessionUpdate(ctx, 101, {
+      sessionEnd: '2026-01-01T10:50:00.000Z'
+    }, 1);
+    await $check`should finalize the active pause at the chosen end time when closing`
+      .value(closed)
+      .isObject()
+      .eq($.isOpen, false)
+      .eq($.isPaused, false)
+      .eq($.pausedAt, null)
+      .eq($.pausedSeconds, 1860);
+
+    const reopened = await dbSessionUpdate(ctx, 101, { sessionEnd: null }, 1);
+    await $check`should clear pause state but keep break total when reopening`
+      .value(reopened)
+      .isObject()
+      .eq($.isOpen, true)
+      .eq($.isPaused, false)
+      .eq($.pausedAt, null)
+      .eq($.pausedSeconds, 1860);
+
+    await ctx.env.DB.prepare(`
+      UPDATE SessionReport SET pausedAt = '2026-01-01T10:20:00.000Z' WHERE id = 101
+    `).run();
+
+    const edited = await dbSessionUpdate(ctx, 101, { title: 'Still open' }, 1);
+    await $check`should keep an active pause during an ordinary edit`
+      .value(edited)
+      .isObject()
+      .eq($.title, 'Still open')
+      .eq($.isPaused, true)
+      .eq($.pausedAt, '2026-01-01T10:20:00.000Z')
+      .eq($.pausedSeconds, 1860);
+
+    // The edit dialog always sends the blank end field as sessionEnd: null for
+    // an open report; saving it must not clear the active pause.
+    const editedBlankEnd = await dbSessionUpdate(ctx, 101, {
+      sessionEnd: null,
+      title: 'Still open with blank end'
+    }, 1);
+    await $check`should keep an active pause when an open edit sends a blank end`
+      .value(editedBlankEnd)
+      .isObject()
+      .eq($.title, 'Still open with blank end')
+      .eq($.isOpen, true)
+      .eq($.isPaused, true)
+      .eq($.pausedAt, '2026-01-01T10:20:00.000Z')
+      .eq($.pausedSeconds, 1860);
+
+    await ctx.env.DB.prepare(`
+      UPDATE SessionReport
+         SET pausedAt = '2026-01-01T10:20:00.000Z', pausedSeconds = 7
+       WHERE id = 101
+    `).run();
+
+    const early = await dbSessionUpdate(ctx, 101, {
+      sessionEnd: '2026-01-01T10:10:00.000Z'
+    }, 1);
+    await $check`should add zero pause seconds when closing before the pause started`
+      .value(early)
+      .isObject()
+      .eq($.isOpen, false)
+      .eq($.pausedAt, null)
+      .eq($.pausedSeconds, 7);
+
+    const closedPause = await dbSessionPause(ctx, 101, 1);
+    const closedResume = await dbSessionResume(ctx, 101, 1);
+    await $check`should leave a closed session unchanged on pause`
+      .value(closedPause)
+      .isObject()
+      .eq($.isPaused, false)
+      .eq($.pausedAt, null)
+      .eq($.pausedSeconds, 7);
+
+    await $check`should leave a closed session unchanged on resume`
+      .value(closedResume)
+      .isObject()
+      .eq($.isPaused, false)
+      .eq($.pausedAt, null)
+      .eq($.pausedSeconds, 7);
+
+    await dbSessionUpdate(ctx, 101, { sessionEnd: null }, 1);
+    await ctx.env.DB.prepare(`
+      UPDATE SessionReport SET pausedAt = '2026-01-01T10:30:00.000Z' WHERE id = 101
+    `).run();
+
+    const list = await dbSessionList(ctx, { userId: 1, status: 'open' });
+    await $check`should expose pause state on open session list rows`
+      .value(list.find(row => row.id === 101))
+      .isObject()
+      .eq($.isPaused, true)
+      .eq($.pausedAt, '2026-01-01T10:30:00.000Z')
+      .eq($.pausedSeconds, 7);
   },
 });
 

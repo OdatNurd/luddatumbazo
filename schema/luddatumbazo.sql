@@ -443,7 +443,13 @@ CREATE TABLE SessionReport (
     sessionBegin TIME NOT NULL,
     sessionEnd TIME DEFAULT(NULL),
 
-    isLearning INTEGER DEFAULT(false)
+    isLearning INTEGER DEFAULT(false),
+
+    -- Pause / break-time tracking. pausedAt holds the UTC start of the active
+    -- pause (NULL when not paused); pausedSeconds is the sum of completed
+    -- pauses in whole seconds. The defaults let existing inserts omit both.
+    pausedAt TIME DEFAULT(NULL),
+    pausedSeconds INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX idx_session_game ON SessionReport(gameId);
 CREATE INDEX idx_session_game_names ON SessionReport(gameId, gameName);

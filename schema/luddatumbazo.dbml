@@ -418,6 +418,12 @@ Table SessionReport {
 
   isLearning INTEGER [default: false]
 
+  // Pause / break-time tracking. pausedAt holds the UTC start of the active
+  // pause (null when not paused); pausedSeconds is the sum of completed pauses
+  // in whole seconds.
+  pausedAt TIME [default: null, note: 'UTC start of the active pause; null when not paused']
+  pausedSeconds INTEGER [not null, default: 0, note: 'total completed break time in whole seconds']
+
   indexes {
     gameId [name: 'idx_session_game']
     (gameId, gameName) [name: 'idx_session_game_names']

@@ -307,7 +307,9 @@
         { "id": 4, "name": "loggingPlayerId", "type": "INTEGER", "default": "", "check": "", "primary": false, "unique": false, "notNull": false, "increment": false, "comment": "the user who filed the report" },
         { "id": 5, "name": "sessionBegin", "type": "TIME", "default": "", "check": "", "primary": false, "unique": false, "notNull": true, "increment": false, "comment": "" },
         { "id": 6, "name": "sessionEnd", "type": "TIME", "default": "", "check": "", "primary": false, "unique": false, "notNull": false, "increment": false, "comment": "" },
-        { "id": 7, "name": "isLearning", "type": "INTEGER", "default": "false", "check": "", "primary": false, "unique": false, "notNull": false, "increment": false, "comment": "" }
+        { "id": 7, "name": "isLearning", "type": "INTEGER", "default": "false", "check": "", "primary": false, "unique": false, "notNull": false, "increment": false, "comment": "" },
+        { "id": 8, "name": "pausedAt", "type": "TIME", "default": "NULL", "check": "", "primary": false, "unique": false, "notNull": false, "increment": false, "comment": "UTC start of the active pause; NULL when not paused" },
+        { "id": 9, "name": "pausedSeconds", "type": "INTEGER", "default": "0", "check": "", "primary": false, "unique": false, "notNull": true, "increment": false, "comment": "total completed break time in whole seconds" }
       ],
       "comment": "An entry for a specific session report. playType is constrained to the five values in session_play_type",
       "indices": [
