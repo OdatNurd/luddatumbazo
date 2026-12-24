@@ -230,6 +230,85 @@ export default Collection`Session Schema Validation`({
         players: [{ score: 42 }]
       }, validateZod))
       .isResponseWithStatus($, 400);
+
+    await $check`should accept a roster with a kept player, a user and a guest`
+      .value(schemaTest('json', UpdateSessionReportSchema, {
+        roster: [
+          { playerId: 12, score: 42, isWinner: true, isStartingPlayer: true },
+          { userId: 3, score: 7 },
+          { firstName: 'Dana', lastName: '', score: 1 }
+        ]
+      }, validateZod))
+      .isObject()
+      .eq($.roster.length, 3)
+      .eq($.roster[0].playerId, 12)
+      .eq($.roster[0].score, 42)
+      .eq($.roster[0].isWinner, true)
+      .eq($.roster[0].isStartingPlayer, true)
+      .eq($.roster[1].userId, 3)
+      .eq($.roster[1].score, 7)
+      .eq($.roster[1].isWinner, false)
+      .eq($.roster[1].isStartingPlayer, false)
+      .eq($.roster[2].firstName, 'Dana')
+      .eq($.roster[2].lastName, '')
+      .eq($.roster[2].score, 1)
+      .eq($.roster[2].isWinner, false);
+
+    await $check`should default omitted roster results to zero and false`
+      .value(schemaTest('json', UpdateSessionReportSchema, {
+        roster: [{ playerId: 12 }]
+      }, validateZod))
+      .isObject()
+      .eq($.roster[0].score, 0)
+      .eq($.roster[0].isWinner, false)
+      .eq($.roster[0].isStartingPlayer, false);
+
+    await $check`should reject an empty roster`
+      .value(schemaTest('json', UpdateSessionReportSchema, { roster: [] }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should reject a roster entry with no identity`
+      .value(schemaTest('json', UpdateSessionReportSchema, {
+        roster: [{ score: 5 }]
+      }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should reject a roster entry with more than one identity`
+      .value(schemaTest('json', UpdateSessionReportSchema, {
+        roster: [{ playerId: 1, userId: 2 }]
+      }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should reject a guest entry without a last name`
+      .value(schemaTest('json', UpdateSessionReportSchema, {
+        roster: [{ firstName: 'Dana' }]
+      }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should reject a guest entry without a first name`
+      .value(schemaTest('json', UpdateSessionReportSchema, {
+        roster: [{ lastName: 'Scully' }]
+      }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should reject players and roster in the same update`
+      .value(schemaTest('json', UpdateSessionReportSchema, {
+        players: [{ playerId: 1, score: 2 }],
+        roster: [{ playerId: 1, score: 2 }]
+      }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should reject a repeated player id in a roster`
+      .value(schemaTest('json', UpdateSessionReportSchema, {
+        roster: [{ playerId: 1 }, { playerId: 1 }]
+      }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should reject a repeated user id in a roster`
+      .value(schemaTest('json', UpdateSessionReportSchema, {
+        roster: [{ userId: 2 }, { userId: 2 }]
+      }, validateZod))
+      .isResponseWithStatus($, 400);
   },
 });
 

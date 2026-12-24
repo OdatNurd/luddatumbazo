@@ -478,6 +478,17 @@
     };
   };
 
+  // The result fields sent for a player key: a blank score saves as 0 and only
+  // the chosen starting player carries that flag.
+  const resultFor = key => {
+    const result = resultOf(key);
+    return {
+      isStartingPlayer: key === startingKey,
+      score: String(result.score ?? '').trim() === '' ? 0 : Number(result.score),
+      isWinner: result.isWinner === true
+    };
+  };
+
   // ---------------------------------------------------------------------------
 
   // Format a millisecond span with the compact Luxon wording the dialog has
@@ -728,11 +739,36 @@
     };
   };
 
+  // The guest name pair for a guest row: the guest book record when it is
+  // loaded, otherwise the name written on the current report.
+  const guestNames = id => {
+    const known = knownGuests.find(entry => String(entry.id) === String(id));
+    if (known !== null && known !== undefined) {
+      return { firstName: known.firstName, lastName: known.lastName };
+    }
+
+    const existing = (session?.players ?? []).find(player => player.isUser === false &&
+      String(player.userId) === String(id));
+
+    return splitGuestName(existing?.name ?? '');
+  };
+
   // Convert a local datetime-local value to the UTC ISO string the API schema
   // accepts. Returns null for a blank or invalid value.
   const toISO = value => {
     const dt = DateTime.fromISO(value);
     return dt.isValid ? dt.toUTC().toISO() : null;
+  };
+
+  // Normalize a stored end value for sending back unchanged. The edit form
+  // only has minute precision; when the field was not changed, the exact
+  // stored value goes back so seconds are not rounded off.
+  const savedEnd = value => {
+    if (value === null || value === undefined) {
+      return null;
+    }
+
+    return DateTime.isDateTime(value) ? value.toUTC().toISO() : value;
   };
 
   // Validate the form, collecting the begin/end values that a save needs.
@@ -767,49 +803,22 @@
       if (String(score ?? '').trim() !== '' && Number.isFinite(Number(score)) === false) {
         return { error: `Enter a numeric score for ${row.label}.` };
       }
-
-      if (editing === true && row.playerId === null) {
-        return { error: `Unable to identify the saved player row for ${row.label}.` };
-      }
     }
 
     return { begin, end };
   };
 
-  // Build the player records shared by both the create and update payloads.
+  // Build the player records for a new report.
   const buildPlayers = () => {
-    const starting = startingKey;
-    const resultFor = key => {
-      const result = resultOf(key);
-      return {
-        isStartingPlayer: key === starting,
-        score: String(result.score ?? '').trim() === '' ? 0 : Number(result.score),
-        isWinner: result.isWinner === true
-      };
-    };
-
     const users = form.users.map(id => ({
       userId: Number(id),
       ...resultFor(`u:${id}`)
     }));
 
-    const guests = form.guests.map(id => {
-      const key = `g:${id}`;
-      const known = knownGuests.find(entry => String(entry.id) === String(id));
-      const existing = (editing === true)
-        ? (session.players ?? []).find(player => player.isUser === false &&
-                                                    String(player.userId) === String(id))
-        : null;
-
-      const names = (known !== null && known !== undefined)
-        ? { firstName: known.firstName, lastName: known.lastName }
-        : splitGuestName(existing?.name ?? '');
-
-      return {
-        ...names,
-        ...resultFor(key)
-      };
-    });
+    const guests = form.guests.map(id => ({
+      ...guestNames(id),
+      ...resultFor(`g:${id}`)
+    }));
 
     for (const name of newGuestNames) {
       guests.push({
@@ -820,6 +829,28 @@
 
     return { users, guests };
   };
+
+  // Build the complete roster for an edit. Kept rows keep their stable player
+  // row id; newly picked users and guests are identified the same way add mode
+  // identifies them.
+  const buildRoster = () => playerRows.map(row => {
+    const results = resultFor(row.key);
+
+    if (row.playerId !== null) {
+      return { playerId: row.playerId, ...results };
+    }
+
+    if (row.key.startsWith('u:')) {
+      return { userId: Number(row.key.slice(2)), ...results };
+    }
+
+    if (row.key.startsWith('n:')) {
+      return { ...splitGuestName(row.key.slice(2)), ...results };
+    }
+
+    // A known guest newly added during this edit.
+    return { ...guestNames(row.key.slice(2)), ...results };
+  });
 
   // Set the end field to now without saving. The user can adjust the time (or
   // anything else) before pressing Save; an ordinary save with a blank end
@@ -849,22 +880,26 @@
       let result;
 
       if (editing === true) {
-        const players = playerRows.map(row => ({
-          playerId: row.playerId,
-          ...resultOf(row.key),
-          score: String(resultOf(row.key).score ?? '').trim() === ''
-            ? 0
-            : Number(resultOf(row.key).score),
-          isStartingPlayer: row.key === startingKey
-        }));
+        // Keep the stored end time exact when the end field was not changed;
+        // the datetime input only carries minutes. A Finish Session prefill
+        // also counts as unchanged and still closes at the prefill time.
+        const endUnchanged = form.sessionEnd === toLocalInput(session.sessionEnd);
+        const sessionEnd = endUnchanged
+          ? savedEnd(session.sessionEnd)
+          : checked.end;
 
-        result = await api.session.update(session.sessionId ?? session.id, {
-          sessionEnd: checked.end,
+        // Every edit sends the complete roster. Roster changes follow the same
+        // edit rule as the other fields, so a closed report keeps its roster
+        // editable for the reporter.
+        const update = {
+          sessionEnd,
           isLearning: form.isLearning,
           title: form.title,
           content: form.content,
-          players
-        });
+          roster: buildRoster()
+        };
+
+        result = await api.session.update(session.sessionId ?? session.id, update);
       }
       else {
         result = await api.session.add({
@@ -879,10 +914,11 @@
         });
       }
 
-      // Creating a report may have added guests; refresh the shared list so
-      // they can be picked immediately next time. A failed refresh must not
-      // turn a successful save into an apparent failure, so it is contained.
-      if (editing === false && newGuestNames.length > 0) {
+      // A save may have added guests, in add mode or in an edit; refresh the
+      // shared list so they can be picked immediately next time. A failed
+      // refresh must not turn a successful save into an apparent failure, so
+      // it is contained.
+      if (newGuestNames.length > 0) {
         try {
           await people.refresh();
         }
@@ -911,6 +947,11 @@
   $: sessionIsOpen = editing === true &&
     (session.isOpen === true || session.sessionEnd === null || session.sessionEnd === undefined);
 
+  // The player-editing note shown in edit mode. The edit dialog only opens for
+  // someone who may edit the report (the reporter on a closed report, or a
+  // reporter or user player while it is open), so the pickers stay enabled.
+  const rosterNotice = 'Players can be added or removed.';
+
   // A blank title is filled by the server with "Play of <game name>". Show that
   // default while adding so the result of leaving the field empty is clear; an
   // existing report keeps whatever title it already has.
@@ -929,6 +970,7 @@
   {#if editing}
     <div class="edit-note">
       Not all fields can be edited after a report is filed.
+      {rosterNotice}
     </div>
   {/if}
 
@@ -1030,8 +1072,15 @@
           is saved.
         </div>
 
+        {#if editing}
+          <div class="muted">
+            {rosterNotice}
+            Removing a player deletes their result for this session.
+          </div>
+        {/if}
+
         <div class="stats">
-          <wa-select multiple label="Users" value={form.users} disabled={editing}
+          <wa-select multiple label="Users" value={form.users}
                      on:input={e => form.users = e.target.value ?? []}
                      on:change={e => form.users = e.target.value ?? []}>
             {#each users as entry (entry.id)}
@@ -1039,7 +1088,7 @@
             {/each}
           </wa-select>
 
-          <wa-select multiple label="Guests" value={form.guests} disabled={editing}
+          <wa-select multiple label="Guests" value={form.guests}
                      on:input={e => form.guests = e.target.value ?? []}
                      on:change={e => form.guests = e.target.value ?? []}>
             {#each knownGuests as entry (entry.id)}
@@ -1049,7 +1098,7 @@
         </div>
 
         <wa-tag-input label="New guests" placeholder="Guest name"
-                      value={form.newGuests} disabled={editing}
+                      value={form.newGuests}
                       on:input={e => form.newGuests = e.target.value ?? []}
                       on:change={e => form.newGuests = e.target.value ?? []}
                       on:wa-input={e => form.newGuests = e.target.value ?? []}></wa-tag-input>

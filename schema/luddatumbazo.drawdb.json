@@ -355,10 +355,12 @@
         { "id": 6, "name": "score", "type": "INTEGER", "default": "0", "check": "", "primary": false, "unique": false, "notNull": false, "increment": false, "comment": "" },
         { "id": 7, "name": "isWinner", "type": "INTEGER", "default": "false", "check": "", "primary": false, "unique": false, "notNull": false, "increment": false, "comment": "" }
       ],
-      "comment": "Tracks a specific player or user in a session report. All four indexes are partial",
+      "comment": "Tracks a specific player or user in a session report. All six indexes are partial; the two unique indexes prevent duplicate players in one session",
       "indices": [
         { "name": "idx_session_players", "unique": false, "fields": ["sessionId", "userId"] },
         { "name": "idx_session_guests", "unique": false, "fields": ["sessionId", "guestId"] },
+        { "name": "idx_session_player_unique_user", "unique": true, "fields": ["sessionId", "userId"] },
+        { "name": "idx_session_player_unique_guest", "unique": true, "fields": ["sessionId", "guestId"] },
         { "name": "idx_session_players_by_user", "unique": false, "fields": ["userId", "sessionId"] },
         { "name": "idx_session_guests_by_guest", "unique": false, "fields": ["guestId", "sessionId"] }
       ],

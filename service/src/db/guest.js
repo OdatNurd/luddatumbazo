@@ -31,52 +31,66 @@ export async function dbGuestUpdate(ctx, inputGuestList) {
     return guest;
   });
 
-  // Grab from the input list all of the names so we can see which ones already
-  // exist in the table.
-  const names = guests.map(el => el.name);
-
-  // Query the database to see which of the included names already have entries
-  // in the table; we don't want to try to insert those.
-  const lookupExisting = ctx.env.DB.prepare(`
-    SELECT id, firstName, lastName, displayName, name FROM GuestUser
-    WHERE name IN (SELECT value from json_each('${JSON.stringify(names)}'))
-  `);
-  const existing = getDBResult('dbGuestUpdate', 'find_existing', await lookupExisting.all());
-
-  // If we got the same number of items out as we put in, there's nothing new to
-  // add so we can just return right now.
-  if (names.length === existing.length) {
-    return existing;
+  // Names identify a guest, and the name columns are COLLATE NOCASE, so two
+  // spellings that differ only in case are the same person. Collapse repeated
+  // names first so a repeated entry cannot insert the same guest twice.
+  const nameKey = guest => `${guest.firstName} ${guest.lastName}`.toLowerCase();
+  const wanted = [];
+  const seen = new Set();
+  for (const guest of guests) {
+    const key = nameKey(guest);
+    if (seen.has(key) === false) {
+      seen.add(key);
+      wanted.push({
+        firstName: guest.firstName,
+        lastName: guest.lastName,
+        displayName: guest.displayName
+      });
+    }
   }
 
-  // Not all of the items exist; get the list of existing names so that we can
-  // see what needs to be added.
-  const existingNames = existing.map(el => el.name);
+  if (wanted.length === 0) {
+    return [];
+  }
 
-  // Gather from the input all of the records whose names don't appear in the
-  // list of existing guests; these are the ones we need to add.
-  const insertMetadata = guests.filter(el => existingNames.indexOf(el.name) === -1);
+  // Look up every requested name in one bound query. The comparison uses the
+  // column's NOCASE collation so an existing "Donna Martin" is found for
+  // "donna martin", and the names are passed as a bound JSON parameter so a
+  // name with an apostrophe is just data.
+  const lookupExisting = () => ctx.env.DB.prepare(`
+    SELECT id, firstName, lastName, displayName, name FROM GuestUser
+     WHERE EXISTS (
+       SELECT 1
+         FROM json_each(?1) AS wanted
+        WHERE GuestUser.firstName = json_extract(wanted.value, '$.firstName') COLLATE NOCASE
+          AND GuestUser.lastName = json_extract(wanted.value, '$.lastName') COLLATE NOCASE
+     )
+  `).bind(JSON.stringify(wanted)).all();
 
-  // Construct an insert statement that we can use to insert a new record when
-  // needed.
-  const insertNew = ctx.env.DB.prepare(`INSERT INTO GuestUser VALUES(NULL, ?1, ?2, ?3)`);
-  const insertBatch = insertMetadata.map(el => insertNew.bind(el.firstName, el.lastName, el.displayName));
+  const existing = getDBResult('dbGuestUpdate', 'find_existing', await lookupExisting());
 
-  // If the batch is not empty, then we can execute to insert the new ones.
-  // The batch returns an array of results, one per item in the input, but none
-  // of them have any details since they are insert statements.
-  if (insertBatch.length > 0) {
+  // Anything not already present needs a new row.
+  const existingKeys = new Set(existing.map(record => nameKey(record)));
+  const missing = wanted.filter(name => existingKeys.has(nameKey(name)) === false);
+
+  if (missing.length > 0) {
+    const insertNew = ctx.env.DB.prepare(`
+      INSERT INTO GuestUser (firstName, lastName, displayName) VALUES (?1, ?2, ?3)
+    `);
+    const insertBatch = missing.map(name => insertNew.bind(
+      name.firstName, name.lastName, name.displayName));
+
     const batched = await ctx.env.DB.batch(insertBatch);
     getDBResult('dbGuestUpdate', 'insert_guest', batched);
   }
 
-  // Now look up all of the existing records based on the names we were given;
-  // this will now be all of them.
-  // TODO:
-  //   To be more resource friendly, this could look up only those items whose
-  //   slugs are in the insertMetadata list, and then combine them with the
-  //   initial results, rather than re-scanning for items we already found.
-  return getDBResult('dbGuestUpdate', 'final_lookup', await lookupExisting.all())
+  // Read back all requested names so every returned record carries its id and
+  // stored names.
+  if (missing.length === 0) {
+    return existing;
+  }
+
+  return getDBResult('dbGuestUpdate', 'final_lookup', await lookupExisting());
 }
 
 

@@ -1,6 +1,8 @@
 /******************************************************************************/
 
 
+import { HttpError } from '@odatnurd/cf-requests';
+
 import { getDBResult, mapIntFieldsToBool } from '#db/common';
 
 import { BGGLookupError } from '#db/exceptions';
@@ -146,14 +148,19 @@ async function validateSessionGuests(ctx, sessionData) {
   });
   const playerGuests = await dbGuestUpdate(ctx, playerGuestNames);
 
+  // Match by the same lowercased name key the guest helper uses. An existing
+  // guest comes back with its stored spelling, which may differ in case from
+  // the typed name that resolved to it.
+  const guestKey = guest => `${guest.firstName} ${guest.lastName}`.toLowerCase();
+  const guestsByKey = new Map(playerGuests.map(entry => [guestKey(entry), entry]));
+
   // Map across all of the guests in the found list; for each one, find the
   // guest in the original, and copy the fields over, then return the newly
   // copied object.
   sessionData.players.guests = sessionData.players.guests.map(guest => {
     // Find the entry in the playerGuests lookup that matches; copy the id and
     // name from it into here.
-    const dbGuest = playerGuests.find(entry => entry.firstName === guest.firstName &&
-                                               entry.lastName === guest.lastName);
+    const dbGuest = guestsByKey.get(guestKey(guest));
     if (dbGuest === undefined) {
       throw new Error(`unable to find entry for guest ${guest.firstName} ${guest.lastName}`);
     }
@@ -306,6 +313,279 @@ async function insertSessionDetails(ctx, session) {
   // select that asked what the new sessionId is; fetch that and return it
   // back while trying not to be sick at how that looks.
   return result[result.length - 2][0].id;
+}
+
+
+/******************************************************************************/
+
+
+/* Validate the identity shape of a single roster entry. The route schema
+ * already enforces this for HTTP requests; checking it again keeps direct
+ * callers from building an ambiguous row. */
+function validateRosterEntry(entry) {
+  if (entry === null || typeof entry !== 'object') {
+    throw new HttpError('invalid roster entry', 400);
+  }
+
+  const hasPlayer = entry.playerId !== undefined;
+  const hasUser = entry.userId !== undefined;
+  const hasGuest = entry.firstName !== undefined || entry.lastName !== undefined;
+
+  if ([hasPlayer, hasUser, hasGuest].filter(Boolean).length !== 1) {
+    throw new HttpError(
+      'each roster entry needs exactly one of playerId, userId, or a guest name', 400);
+  }
+
+  if (hasGuest && (entry.firstName === undefined || entry.lastName === undefined)) {
+    throw new HttpError('guest entries need firstName and lastName', 400);
+  }
+}
+
+
+/* The normalized name pair and lookup key for a guest roster entry. The key is
+ * lowercased so a name typed in different case maps to the same guest row,
+ * matching the case-insensitive guest name column. */
+const normalizeGuestName = entry => ({
+  firstName: String(entry.firstName ?? '').trim(),
+  lastName: String(entry.lastName ?? '').trim()
+});
+
+const guestNameKey = name => `${name.firstName} ${name.lastName}`.toLowerCase();
+
+
+/* Verify that every user id named in a roster exists; an unknown user raises
+ * a 400 error. */
+async function validateRosterUsers(ctx, userIds) {
+  if (userIds.length === 0) {
+    return;
+  }
+
+  const userQuery = await ctx.env.DB.prepare(`
+    SELECT id FROM User
+     WHERE id IN (SELECT value FROM json_each(?1))
+  `).bind(JSON.stringify(userIds)).all();
+  const users = getDBResult('planSessionRoster', 'find_users', userQuery);
+  const knownIds = new Set(users.map(user => Number(user.id)));
+
+  for (const userId of userIds) {
+    if (knownIds.has(userId) === false) {
+      throw new HttpError(`invalid player user: no such user ${userId}`, 400);
+    }
+  }
+}
+
+
+/* Resolve guest name pairs through the same helper add mode uses. Missing
+ * guests are created; the result is keyed by the lowercased full name so an
+ * entry can find its guest row again even when the stored name differs in
+ * case. Duplicate name pairs are removed before the call so a repeated entry
+ * cannot create two guest records. */
+async function resolveRosterGuests(ctx, names) {
+  if (names.length === 0) {
+    return new Map();
+  }
+
+  const records = await dbGuestUpdate(ctx, names.map(name => ({
+    firstName: name.firstName,
+    lastName: name.lastName
+  })));
+
+  const guestMap = new Map();
+  for (const record of records) {
+    guestMap.set(guestNameKey({
+      firstName: record.firstName,
+      lastName: record.lastName
+    }), record);
+  }
+
+  return guestMap;
+}
+
+
+/* Turn a complete roster update into the batch statements that write it.
+ *
+ * Existing rows are kept by playerId and take the submitted results; rows not
+ * listed are deleted; user and guest entries are inserted as new rows. The
+ * reporter flag is always recomputed from the session's loggingPlayerId so
+ * ownership never changes. Roster rule failures throw an HttpError with status
+ * 400 so the route returns a client error instead of a server error. */
+async function planSessionRoster(ctx, sessionData, roster) {
+  if (Array.isArray(roster) === false || roster.length === 0) {
+    throw new HttpError('roster must contain at least one player', 400);
+  }
+
+  for (const entry of roster) {
+    validateRosterEntry(entry);
+  }
+
+  const sessionId = sessionData.sessionId;
+  const loggingPlayerId = (sessionData.loggingPlayerId === null ||
+                          sessionData.loggingPlayerId === undefined)
+    ? null
+    : Number(sessionData.loggingPlayerId);
+  const currentById = new Map(sessionData.players.map(player =>
+    [Number(player.playerId), player]));
+
+  // First settle the kept rows; this also tells us which current rows are
+  // removed and which users and guests they already cover.
+  const playerEntries = [];
+  const seenPlayerIds = new Set();
+  const keptUserIds = new Set();
+  const keptGuestIds = new Set();
+
+  for (const entry of roster) {
+    if (entry.playerId === undefined) {
+      continue;
+    }
+
+    const playerId = Number(entry.playerId);
+    if (Number.isInteger(playerId) === false) {
+      throw new HttpError(`invalid player id ${entry.playerId}`, 400);
+    }
+    if (seenPlayerIds.has(playerId) === true) {
+      throw new HttpError(`duplicate roster player ${playerId}`, 400);
+    }
+
+    const current = currentById.get(playerId);
+    if (current === undefined) {
+      throw new HttpError(`session has no player ${playerId}`, 400);
+    }
+
+    seenPlayerIds.add(playerId);
+    if (current.isUser === true) {
+      keptUserIds.add(Number(current.userId));
+    }
+    else {
+      keptGuestIds.add(Number(current.userId));
+    }
+    playerEntries.push({ entry, current });
+  }
+
+  const removedIds = sessionData.players
+    .map(player => Number(player.playerId))
+    .filter(playerId => seenPlayerIds.has(playerId) === false);
+
+  // Users named in the roster must exist and must not repeat a kept user.
+  const userEntries = [];
+  const seenUserIds = new Set();
+
+  for (const entry of roster) {
+    if (entry.userId === undefined) {
+      continue;
+    }
+
+    const userId = Number(entry.userId);
+    if (Number.isInteger(userId) === false) {
+      throw new HttpError(`invalid player user id ${entry.userId}`, 400);
+    }
+    if (seenUserIds.has(userId) === true) {
+      throw new HttpError(`duplicate roster user ${userId}`, 400);
+    }
+    if (keptUserIds.has(userId) === true) {
+      throw new HttpError(`user ${userId} is already on the roster`, 400);
+    }
+
+    seenUserIds.add(userId);
+    userEntries.push({ entry, userId });
+  }
+  await validateRosterUsers(ctx, [...seenUserIds]);
+
+  // Guests are collected as unique normalized names, then resolved together
+  // so an existing guest row is reused and a new one is created only once.
+  const guestEntries = [];
+  const guestNames = new Map();
+
+  for (const entry of roster) {
+    if (entry.playerId !== undefined || entry.userId !== undefined) {
+      continue;
+    }
+
+    const name = normalizeGuestName(entry);
+    if (name.firstName === '') {
+      throw new HttpError('guest entries need a first name', 400);
+    }
+
+    const key = guestNameKey(name);
+    if (guestNames.has(key) === false) {
+      guestNames.set(key, name);
+    }
+    guestEntries.push({ entry, key });
+  }
+
+  const guestRecords = await resolveRosterGuests(ctx, [...guestNames.values()]);
+  const seenGuestIds = new Set();
+
+  for (const guestEntry of guestEntries) {
+    const record = guestRecords.get(guestEntry.key);
+    if (record === undefined) {
+      throw new HttpError(
+        `unable to resolve guest ${guestEntry.entry.firstName} ${guestEntry.entry.lastName}`, 400);
+    }
+
+    const guestId = Number(record.id);
+    if (seenGuestIds.has(guestId) === true || keptGuestIds.has(guestId) === true) {
+      throw new HttpError(`duplicate roster guest ${record.displayName}`, 400);
+    }
+
+    seenGuestIds.add(guestId);
+    guestEntry.guestId = guestId;
+  }
+
+  const statements = [];
+
+  if (removedIds.length > 0) {
+    statements.push(ctx.env.DB.prepare(`
+      DELETE FROM SessionReportPlayer
+       WHERE sessionId = ?1
+         AND id IN (SELECT value FROM json_each(?2))
+    `).bind(sessionId, JSON.stringify(removedIds)));
+  }
+
+  const updateKept = ctx.env.DB.prepare(`
+    UPDATE SessionReportPlayer
+       SET isReporter = ?3, isStartingPlayer = ?4, score = ?5, isWinner = ?6
+     WHERE sessionId = ?1 AND id = ?2
+  `);
+
+  for (const { entry, current } of playerEntries) {
+    const isReporter = current.isUser === true && loggingPlayerId !== null &&
+                       Number(current.userId) === loggingPlayerId;
+
+    statements.push(updateKept.bind(
+      sessionId, Number(current.playerId), int(isReporter),
+      int(entry.isStartingPlayer === true), entry.score ?? 0, int(entry.isWinner === true)
+    ));
+  }
+
+  const insertUser = ctx.env.DB.prepare(`
+    INSERT INTO SessionReportPlayer
+      (sessionId, userId, guestId, isReporter, isStartingPlayer, score, isWinner)
+        VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6)
+  `);
+
+  for (const { entry, userId } of userEntries) {
+    const isReporter = loggingPlayerId !== null && userId === loggingPlayerId;
+
+    statements.push(insertUser.bind(
+      sessionId, userId, int(isReporter),
+      int(entry.isStartingPlayer === true), entry.score ?? 0, int(entry.isWinner === true)
+    ));
+  }
+
+  const insertGuest = ctx.env.DB.prepare(`
+    INSERT INTO SessionReportPlayer
+      (sessionId, userId, guestId, isReporter, isStartingPlayer, score, isWinner)
+        VALUES (?1, NULL, ?2, 0, ?3, ?4, ?5)
+  `);
+
+  for (const { entry, guestId } of guestEntries) {
+    statements.push(insertGuest.bind(
+      sessionId, guestId,
+      int(entry.isStartingPlayer === true), entry.score ?? 0, int(entry.isWinner === true)
+    ));
+  }
+
+  return statements;
 }
 
 
@@ -499,26 +779,42 @@ export async function dbSessionUpdate(ctx, sessionId, updateData, actorId) {
     return null;
   }
 
+  // A partial result update and a complete roster update cannot be sent
+  // together; one would silently contradict the other.
+  if (updateData.players !== undefined && updateData.roster !== undefined) {
+    throw new HttpError('players and roster cannot be combined in one update', 400);
+  }
+
   // Validate the incoming update data, and use it to update looked up session
   // data in order to come up with the final version that we use to update the
   // database.
   const newSessionData = prepareSessionUpdate(sessionData, updateData);
 
-  // Iterate over all of the players in the new session data and return back an
-  // array of updates to update them. The player row id is stable and unique
-  // within the session, so it identifies the row without guessing whether the
-  // player is stored in the user or guest slot.
-  const getPlayerUpdates = () => {
+  // Build only the player statements that this update asked for. A title only
+  // save leaves player rows alone, and a roster save must not update rows that
+  // it is about to delete. For the legacy players field the row id is stable
+  // and unique within the session, so it identifies the row without guessing
+  // whether the player is stored in the user or guest slot.
+  let playerStatements = [];
+  if (updateData.roster !== undefined) {
+    playerStatements = await planSessionRoster(ctx, newSessionData, updateData.roster);
+  }
+  else if (updateData.players !== undefined) {
     const playerUpdate = ctx.env.DB.prepare(`
       UPDATE SessionReportPlayer
          SET isStartingPlayer = ?3, score = ?4, isWinner = ?5
        WHERE sessionId = ?1 AND id = ?2
     `);
+    const playersById = new Map(newSessionData.players.map(player =>
+      [player.playerId, player]));
 
-    return newSessionData.players.map(player => playerUpdate.bind(
-      newSessionData.sessionId, player.playerId,
-      int(player.isStartingPlayer), player.score, int(player.isWinner)
-    ));
+    playerStatements = updateData.players.map(update => {
+      const player = playersById.get(update.playerId);
+      return playerUpdate.bind(
+        newSessionData.sessionId, player.playerId,
+        int(player.isStartingPlayer), player.score, int(player.isWinner)
+      );
+    });
   }
 
   // Prepare the batch of statements that will perform the update.
@@ -557,7 +853,7 @@ export async function dbSessionUpdate(ctx, sessionId, updateData, actorId) {
        WHERE sessionId = ?1
     `).bind(newSessionData.sessionId, newSessionData.title, newSessionData.content),
 
-    ...getPlayerUpdates()
+    ...playerStatements
   ]);
   getDBResult('dbSessionUpdate', 'do_update', update);
 

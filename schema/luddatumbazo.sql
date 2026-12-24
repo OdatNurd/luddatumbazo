@@ -399,6 +399,13 @@ CREATE TABLE SessionReportPlayer (
 );
 CREATE INDEX idx_session_players on SessionReportPlayer(sessionId, userId) WHERE userId IS NOT NULL;
 CREATE INDEX idx_session_guests on SessionReportPlayer(sessionId, guestId) WHERE guestId IS NOT NULL;
+-- One row per user or guest in a session; these reject duplicate players.
+CREATE UNIQUE INDEX idx_session_player_unique_user
+  ON SessionReportPlayer(sessionId, userId)
+  WHERE userId IS NOT NULL;
+CREATE UNIQUE INDEX idx_session_player_unique_guest
+  ON SessionReportPlayer(sessionId, guestId)
+  WHERE guestId IS NOT NULL;
 
 
 --------------------------------------------------------------------------------

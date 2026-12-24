@@ -471,11 +471,13 @@ Table SessionReportPlayer {
   indexes {
     (sessionId, userId) [name: 'idx_session_players']
     (sessionId, guestId) [name: 'idx_session_guests']
+    (sessionId, userId) [name: 'idx_session_player_unique_user', unique]
+    (sessionId, guestId) [name: 'idx_session_player_unique_guest', unique]
     (userId, sessionId) [name: 'idx_session_players_by_user']
     (guestId, sessionId) [name: 'idx_session_guests_by_guest']
   }
 
-  Note: 'Tracks a specific player or user in a specific session report entry. All four indexes are partial: player indexes require the matching id to be non-null'
+  Note: 'Tracks a specific player or user in a specific session report entry. All six indexes are partial: player indexes require the matching id to be non-null. The two unique indexes prevent a user or guest from appearing twice in one session'
 }
 
 // -----------------------------------------------------------------------------

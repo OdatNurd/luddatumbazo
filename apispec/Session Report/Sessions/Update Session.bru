@@ -12,8 +12,30 @@ patch {
 
 body:json {
   {
-    "title": "Play of Azul"
+    "title": "Play of Azul",
+    "roster": [
+      { "playerId": 481, "score": 59, "isWinner": true, "isStartingPlayer": true },
+      { "playerId": 482, "score": 20 },
+      { "userId": 2, "score": 31 },
+      { "firstName": "Dana", "lastName": "Scully", "score": 12 }
+    ]
   }
+}
+
+docs {
+  `roster` replaces the complete player list of a session report. Send either
+  `players` or `roster` in one request, not both. Entries with `playerId` keep
+  that row, entries with `userId` add a user, and entries with
+  `firstName` + `lastName` add a guest (an empty `lastName` is allowed). Rows
+  missing from `roster` are deleted.
+
+  Roster changes follow the same edit rule as the other fields: the reporter
+  may change the roster on an open or closed report, and a user player may
+  change it only while the report is open. A roster update without
+  `sessionEnd` leaves the report open or closed as it was; sending
+  `sessionEnd: null` still reopens a closed report in the same request. Result
+  fields default to score 0, isWinner false and isStartingPlayer false. The
+  example must use real player, user and session ids from the target database.
 }
 
 settings {

@@ -207,13 +207,89 @@ export const NewSessionReportSchema = z.object({
 /******************************************************************************/
 
 
+/* The result fields shared by a roster entry; the defaults match add mode so
+ * an omitted result starts a new player at zero. */
+const rosterResultFields = {
+  isStartingPlayer: z.boolean().default(false),
+  score: z.number().default(0),
+  isWinner: z.boolean().default(false)
+};
+
+
+/* One entry in a complete roster update. Each entry has exactly one identity:
+ * an existing player row id, a user id, or a guest name pair. */
+const RosterEntrySchema = z.object({
+  playerId: z.number().int().optional(),
+  userId: z.number().int().optional(),
+  firstName: z.string().trim().min(1).optional(),
+  lastName: z.string().trim().optional(),
+  ...rosterResultFields
+}).superRefine((entry, ctx) => {
+  const hasPlayer = entry.playerId !== undefined;
+  const hasUser = entry.userId !== undefined;
+  const hasGuest = entry.firstName !== undefined || entry.lastName !== undefined;
+
+  if ([hasPlayer, hasUser, hasGuest].filter(Boolean).length !== 1) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'each roster entry needs exactly one of playerId, userId, or a guest name'
+    });
+  }
+
+  if (hasGuest && (entry.firstName === undefined || entry.lastName === undefined)) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'guest entries need firstName and lastName'
+    });
+  }
+});
+
+
+/* A complete roster must list at least one player, and repeated row ids or
+ * user ids are refused before the database layer sees them. Guest names are
+ * checked after resolution there, because two spellings can be the same guest. */
+const RosterSchema = z.array(RosterEntrySchema).min(1).superRefine((entries, ctx) => {
+  const playerIds = new Set();
+  const userIds = new Set();
+
+  entries.forEach((entry, index) => {
+    if (entry.playerId !== undefined) {
+      if (playerIds.has(entry.playerId) === true) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `duplicate player ${entry.playerId} in roster`,
+          path: [index, 'playerId']
+        });
+      }
+      playerIds.add(entry.playerId);
+    }
+
+    if (entry.userId !== undefined) {
+      if (userIds.has(entry.userId) === true) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `duplicate user ${entry.userId} in roster`,
+          path: [index, 'userId']
+        });
+      }
+      userIds.add(entry.userId);
+    }
+  });
+});
+
+
 /* Updated session reports can adjust a few of the values in the session to
- * "Close" it; the core details, such as the game played or the people that
- * did the playing are static once they are entered. To adjust those, you need
- * to delete and then re-create the session.
+ * "Close" it; the core details, such as the game played or the start time,
+ * are static once they are entered. To adjust those, you need to delete and
+ * then re-create the session.
  *
  * Here the values are optional and have no defaults; any that are not
- * populated will get set from the current data in the session instead. */
+ * populated will get set from the current data in the session instead.
+ *
+ * `players` changes results on existing player rows only. `roster` replaces
+ * the complete player list and follows the same edit rule as the other fields:
+ * the reporter may send it on any report, and a user player while the report
+ * is open. The two fields cannot be combined. */
 export const UpdateSessionReportSchema = z.object({
   // The session end time can be updated, or moved back into an open state.
   sessionEnd: z.string().datetime().nullable().optional(),
@@ -229,8 +305,8 @@ export const UpdateSessionReportSchema = z.object({
   content: z.string().optional(),
 
   // Results can be updated by stable player row id while the report is open
-  // (and by the reporter after it closes). The roster itself is immutable, so
-  // an update may only touch players already on this report.
+  // (and by the reporter after it closes). This is a partial result update, so
+  // it may only touch players already on this report.
   players: z.array(
     z.object({
       playerId: z.number().int(),
@@ -239,7 +315,17 @@ export const UpdateSessionReportSchema = z.object({
       isWinner: z.boolean().optional(),
     })
   ).optional(),
-});
+
+  // A complete player list for the report. Entries with a playerId keep that
+  // row; entries with a userId or a guest name are inserted; any current row
+  // that is not listed is deleted.
+  roster: RosterSchema.optional(),
+}).refine(value =>
+  value.players === undefined || value.roster === undefined, {
+    message: 'players and roster cannot be combined in one update',
+    path: ['roster']
+  }
+);
 
 
 /******************************************************************************/

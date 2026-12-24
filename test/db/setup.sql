@@ -63,6 +63,7 @@ CREATE TABLE GuestUser (
     displayName TEXT NOT NULL COLLATE NOCASE,
     name GENERATED ALWAYS AS (firstName || ' ' || lastName) STORED
 );
+CREATE UNIQUE INDEX idx_guest_name ON GuestUser(firstName, lastName);
 
 
 CREATE TABLE SessionReport (
