@@ -335,7 +335,8 @@
       ],
       "comment": "Associates game expansions used during a play session",
       "indices": [
-        { "name": "idx_session_expansion_game", "unique": false, "fields": ["sessionId", "expansionId"] }
+        { "name": "idx_session_expansion_unique", "unique": true, "fields": ["sessionId", "expansionId"] },
+        { "name": "idx_session_expansion_expansion", "unique": false, "fields": ["expansionId", "sessionId"] }
       ],
       "color": "#ff4f81"
     },

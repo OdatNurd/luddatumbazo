@@ -2,6 +2,7 @@ import { Collection, $check, $ } from "@axel669/aegis";
 import { execSQLFiles } from "@odatnurd/d1-query/aegis";
 import { HttpError } from "@odatnurd/cf-requests";
 
+import { dbGameDetails, dbGameList } from '#db/game';
 import {
   dbSessionDetails, dbSessionInsert, dbSessionList, dbSessionPause, dbSessionResume,
   dbSessionStatus, dbSessionUpdate
@@ -523,6 +524,175 @@ export default Collection`Session Status, List Filters, and Pause`({
   /****************************************************************************/
 
 
+  "break editing": async ({ runScope: ctx }) => {
+    await execSQLFiles(ctx.env.DB, 'test/db/setup.sql');
+
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare(`
+        INSERT INTO User
+          (id, externalId, firstName, lastName, displayName, emailAddress)
+             VALUES (1, 'user-1', 'One', 'User', 'User One', 'one@example.com')
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO Game (id, slug, description, publishedIn)
+             VALUES (100, 'test-game', 'A game for session break tests', 2026)
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO GameName (id, gameId, name, isPrimary)
+             VALUES (100, 100, 'Test Game', 1)
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO SessionReport
+          (id, gameId, gameName, playType, loggingPlayerId, sessionBegin, sessionEnd)
+             VALUES (101, 100, 100, 'cardboard', 1, '2026-01-01T10:00:00.000Z', NULL),
+                    (102, 100, 100, 'cardboard', 1, '2026-01-01T10:00:00.000Z', '2026-01-01T11:00:00.000Z')
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO SessionReportDetails (sessionId, title, content)
+             VALUES (101, 'Open report', ''),
+                    (102, 'Closed report', '')
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO SessionReportPlayer (sessionId, userId, guestId, isReporter)
+             VALUES (101, 1, NULL, 1),
+                    (102, 1, NULL, 1)
+      `)
+    ]);
+
+    // Closed report: a supplied total replaces the break, zero removes it, and
+    // an omitted field keeps it.
+    const closedEdited = await dbSessionUpdate(ctx, 102, {
+      pausedSeconds: 600, title: 'Corrected break'
+    }, 1);
+    await $check`should replace the break total on a closed report`
+      .value(closedEdited)
+      .isObject()
+      .eq($.isOpen, false)
+      .eq($.isPaused, false)
+      .eq($.pausedAt, null)
+      .eq($.pausedSeconds, 600);
+
+    const closedKept = await dbSessionUpdate(ctx, 102, { title: 'Another title' }, 1);
+    await $check`should keep the break total when the field is omitted`
+      .value(closedKept)
+      .isObject()
+      .eq($.title, 'Another title')
+      .eq($.pausedSeconds, 600);
+
+    const closedRemoved = await dbSessionUpdate(ctx, 102, { pausedSeconds: 0 }, 1);
+    await $check`should remove all break time when zero is supplied`
+      .value(closedRemoved)
+      .isObject()
+      .eq($.isOpen, false)
+      .eq($.pausedSeconds, 0);
+
+    // Open report, not paused.
+    const openEdited = await dbSessionUpdate(ctx, 102, {
+      sessionEnd: null, pausedSeconds: 300
+    }, 1);
+    await $check`should replace the break total on an open report`
+      .value(openEdited)
+      .isObject()
+      .eq($.isOpen, true)
+      .eq($.isPaused, false)
+      .eq($.pausedSeconds, 300);
+
+    // Open report with an active pause: an ordinary edit keeps both the pause
+    // and the total; a supplied total replaces the completed total and keeps
+    // the active pause; resume then adds the active pause to the new total.
+    await ctx.env.DB.prepare(`
+      UPDATE SessionReport
+         SET pausedAt = '2026-01-01T10:20:00.000Z', pausedSeconds = 900
+       WHERE id = 102
+    `).run();
+
+    const pausedKept = await dbSessionUpdate(ctx, 102, { title: 'Still paused' }, 1);
+    await $check`should keep an active pause and its total on an ordinary edit`
+      .value(pausedKept)
+      .isObject()
+      .eq($.title, 'Still paused')
+      .eq($.isPaused, true)
+      .eq($.pausedAt, '2026-01-01T10:20:00.000Z')
+      .eq($.pausedSeconds, 900);
+
+    const pausedEdited = await dbSessionUpdate(ctx, 102, { pausedSeconds: 120 }, 1);
+    await $check`should replace the completed total and keep the active pause`
+      .value(pausedEdited)
+      .isObject()
+      .eq($.isPaused, true)
+      .eq($.pausedAt, '2026-01-01T10:20:00.000Z')
+      .eq($.pausedSeconds, 120);
+
+    const resumed = await dbSessionResume(ctx, 102, 1);
+    await $check`should clear the active pause on resume after a break edit`
+      .value(resumed)
+      .isObject()
+      .eq($.isPaused, false)
+      .eq($.pausedAt, null);
+    await $check`should add the active pause to the corrected total on resume`
+      .value(resumed.pausedSeconds > 120)
+      .eq($, true);
+
+    // Closing while paused without the field keeps the existing rule.
+    await ctx.env.DB.prepare(`
+      UPDATE SessionReport
+         SET pausedAt = '2026-01-01T10:20:00.000Z', pausedSeconds = 60
+       WHERE id = 101
+    `).run();
+
+    const closedNoOverride = await dbSessionUpdate(ctx, 101, {
+      sessionEnd: '2026-01-01T10:50:00.000Z'
+    }, 1);
+    await $check`should add the active pause when closing without a break total`
+      .value(closedNoOverride)
+      .isObject()
+      .eq($.isOpen, false)
+      .eq($.isPaused, false)
+      .eq($.pausedAt, null)
+      .eq($.pausedSeconds, 1860);
+
+    // Closing while paused with a supplied total uses the supplied total as
+    // the base, then adds the active pause finalized at the new end time.
+    await ctx.env.DB.prepare(`
+      UPDATE SessionReport
+         SET pausedAt = '2026-01-01T10:20:00.000Z', pausedSeconds = 9999
+       WHERE id = 102
+    `).run();
+
+    const closedWithOverride = await dbSessionUpdate(ctx, 102, {
+      sessionEnd: '2026-01-01T10:50:00.000Z', pausedSeconds: 300
+    }, 1);
+    await $check`should add the closing active pause to the supplied total`
+      .value(closedWithOverride)
+      .isObject()
+      .eq($.isOpen, false)
+      .eq($.isPaused, false)
+      .eq($.pausedAt, null)
+      .eq($.pausedSeconds, 2100);
+
+    const reopened = await dbSessionUpdate(ctx, 102, { sessionEnd: null }, 1);
+    await $check`should keep the corrected total when reopening`
+      .value(reopened)
+      .isObject()
+      .eq($.isOpen, true)
+      .eq($.isPaused, false)
+      .eq($.pausedAt, null)
+      .eq($.pausedSeconds, 2100);
+
+    // Direct callers get a 400-style error for invalid break totals.
+    await $check`should reject a negative break total from a direct caller`
+      .call(dbSessionUpdate, ctx, 102, { pausedSeconds: -1 }, 1)
+      .throws($, 'pausedSeconds must be a non-negative integer', HttpError);
+
+    await $check`should reject a fractional break total from a direct caller`
+      .call(dbSessionUpdate, ctx, 102, { pausedSeconds: 1.5 }, 1)
+      .throws($, 'pausedSeconds must be a non-negative integer', HttpError);
+  },
+
+
+  /****************************************************************************/
+
+
   "roster editing": async ({ runScope: ctx }) => {
     await execSQLFiles(ctx.env.DB, 'test/db/setup.sql');
 
@@ -1001,6 +1171,373 @@ export default Collection`Session Status, List Filters, and Pause`({
       .isObject()
       .eq($.name, 'Donna M.')
       .eq($.score, 2);
+  },
+
+
+  /****************************************************************************/
+
+
+  "session expansions": async ({ runScope: ctx }) => {
+    await execSQLFiles(ctx.env.DB, 'test/db/setup.sql');
+
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare(`
+        INSERT INTO Household (id, name, slug)
+             VALUES (10, 'Shared', 'shared'),
+                    (12, 'Other', 'other')
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO User
+          (id, externalId, firstName, lastName, displayName, emailAddress)
+             VALUES (1, 'user-1', 'One', 'User', 'User One', 'one@example.com'),
+                    (2, 'user-2', 'Two', 'User', 'User Two', 'two@example.com')
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO UserHousehold (userId, householdId, isPrimary)
+             VALUES (1, 10, 1),
+                    (2, 12, 1)
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO Game (id, bggId, slug, description, publishedIn, imagePath)
+             VALUES (100, 1000, 'zeta-base', '', 2020, ''),
+                    (101, 1020, 'alpha-expansion', '', 2020, ''),
+                    (102, 1022, 'beta-expansion', '', 2020, ''),
+                    (103, 1030, 'owned-only', '', 2020, ''),
+                    (104, 1004, 'expansion-only', '', 2020, ''),
+                    (105, 1005, 'both-base', '', 2020, ''),
+                    (106, 1006, 'both-child', '', 2020, ''),
+                    (107, 1070, 'revised-core-set', '', 2020, ''),
+                    (108, 1080, 'revised-core-elves', '', 2020, 'cfi:///luddatumbazo/game/revised-elves.jpg')
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO GameName (id, gameId, name, isPrimary)
+             VALUES (200, 100, 'Zeta Base', 1),
+                    (201, 101, 'Alpha Expansion', 1),
+                    (202, 102, 'Beta Expansion', 1),
+                    (203, 103, 'Owned Only', 1),
+                    (204, 104, 'Expansion Only', 1),
+                    (205, 105, 'Both Base', 1),
+                    (206, 106, 'Both Child', 1),
+                    (207, 107, 'Revised Core Set', 1),
+                    (208, 108, 'Revised Core – Elves of Lórien Starter Deck', 1)
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO GameOwners (householdId, gameId, gameName, gamePublisher, isOnShelf)
+             VALUES (10, 100, 200, 0, 0),
+                    (10, 103, 203, 0, 0),
+                    (12, 102, 202, 0, 0)
+      `),
+      ctx.env.DB.prepare(`
+        INSERT INTO GameExpansion
+          (baseGameId, baseGameBggId, expansionGameId, expansionGameBggId, entryName)
+             VALUES (100, 1000, 104, 1004, 'Expansion Only'),
+                    (105, 1005, 106, 1006, 'Both Child'),
+                    (100, 1000, 105, 1005, 'Both Base'),
+                    (NULL, 1020, NULL, 1022, 'BGG link')
+      `)
+    ]);
+
+    const expansionsForAdd = (expansions, extra = {}) => ({
+      gameId: 100,
+      expansions,
+      playType: 'cardboard',
+      sessionBegin: '2026-02-01T10:00:00.000Z',
+      sessionEnd: null,
+      isLearning: false,
+      title: '',
+      content: '',
+      loggingPlayerId: 1,
+      players: {
+        users: [{ userId: 1, isStartingPlayer: false, score: 0, isWinner: false }],
+        guests: []
+      },
+      ...extra
+    });
+
+    const storedExpansions = async sessionId => {
+      const lookup = await ctx.env.DB.prepare(`
+        SELECT id, expansionId, expansionName
+          FROM SessionReportExpansions
+         WHERE sessionId = ?1
+         ORDER BY expansionId
+      `).bind(sessionId).all();
+      return lookup.results;
+    };
+
+    const added = await dbSessionInsert(ctx, expansionsForAdd([102, 101]));
+
+    await $check`should return sorted expansions from an add with the details shape`
+      .value(added.expansions)
+      .isArray($)
+      .eq($.length, 2)
+      .eq($[0].gameId, 101)
+      .eq($[0].bggId, 1020)
+      .eq($[0].name, 'Alpha Expansion')
+      .eq($[0].slug, 'alpha-expansion')
+      .eq($[1].gameId, 102)
+      .eq($[1].name, 'Beta Expansion');
+
+    await $check`should include imagePath on add response expansions`
+      .value(Object.hasOwn(added.expansions[0], 'imagePath'))
+      .eq($, true);
+
+    const details = await dbSessionDetails(ctx, added.sessionId, 1);
+    await $check`should return the same sorted expansion shape from details`
+      .value(details.expansions)
+      .isArray($)
+      .eq($.length, 2)
+      .eq($[0].gameId, 101)
+      .eq($[0].name, 'Alpha Expansion')
+      .eq($[1].gameId, 102)
+      .eq($[1].name, 'Beta Expansion');
+
+    await $check`should return identical expansion objects from add and details`
+      .value(JSON.stringify(details.expansions))
+      .eq($, JSON.stringify(added.expansions));
+
+    await $check`should store expansion rows with the game and primary name ids`
+      .value((await storedExpansions(added.sessionId)).map(row => [row.expansionId, row.expansionName]))
+      .isArray($)
+      .eq($.length, 2)
+      .eq($[0][0], 101)
+      .eq($[0][1], 201)
+      .eq($[1][0], 102)
+      .eq($[1][1], 202);
+
+    await $check`should reject duplicate expansions on add`
+      .call(dbSessionInsert, ctx, expansionsForAdd([101, 101]))
+      .throws($, 'duplicate expansion 101', HttpError);
+
+    await $check`should reject an unknown expansion on add`
+      .call(dbSessionInsert, ctx, expansionsForAdd([9999]))
+      .throws($, 'no game with ID 9999 found', HttpError);
+
+    await $check`should reject the main game as an expansion on add`
+      .call(dbSessionInsert, ctx, expansionsForAdd([100]))
+      .throws($, 'the main game cannot also be an expansion', HttpError);
+
+    const keptRowId = (await storedExpansions(added.sessionId))
+      .find(row => row.expansionId === 102).id;
+    const updated = await dbSessionUpdate(ctx, added.sessionId, {
+      expansions: [104, 102]
+    }, 1);
+
+    await $check`should add and remove expansions in one update with a sorted response`
+      .value(updated.expansions)
+      .isArray($)
+      .eq($.length, 2)
+      .eq($[0].gameId, 102)
+      .eq($[0].name, 'Beta Expansion')
+      .eq($[1].gameId, 104)
+      .eq($[1].name, 'Expansion Only');
+
+    const rowsAfterUpdate = await storedExpansions(added.sessionId);
+    await $check`should keep the row id of an unchanged expansion`
+      .value(rowsAfterUpdate.find(row => row.expansionId === 102)?.id)
+      .eq($, keptRowId);
+
+    await $check`should remove the expansion that was left out`
+      .value(rowsAfterUpdate.some(row => row.expansionId === 101))
+      .eq($, false);
+
+    await $check`should store the primary name of an added expansion`
+      .value(rowsAfterUpdate.find(row => row.expansionId === 104)?.expansionName)
+      .eq($, 204);
+
+    const detailsAfterUpdate = await dbSessionDetails(ctx, added.sessionId, 1);
+    await $check`should return identical expansion objects from update and details`
+      .value(JSON.stringify(detailsAfterUpdate.expansions))
+      .eq($, JSON.stringify(updated.expansions));
+
+    const list = await dbSessionList(ctx, { userId: 1 });
+    const listRow = list.find(row => row.id === added.sessionId);
+
+    await $check`should include sorted expansions on session list rows`
+      .value(listRow.expansions)
+      .isArray($)
+      .eq($.length, 2)
+      .eq($[0].gameId, 102)
+      .eq($[0].name, 'Beta Expansion')
+      .eq($[0].slug, 'beta-expansion')
+      .eq($[1].gameId, 104)
+      .eq($[1].slug, 'expansion-only');
+
+    await $check`should expose searchable expansion names on session list rows`
+      .value(listRow.expansionNames)
+      .eq($, 'Beta Expansion, Expansion Only');
+
+    await $check`should find a session when filtering by an expansion game`
+      .value((await dbSessionList(ctx, { gameIds: [104] })).map(row => row.id))
+      .isArray($)
+      .eq($.length, 1)
+      .eq($[0], added.sessionId);
+
+    const titleOnly = await dbSessionUpdate(ctx, added.sessionId, { title: 'Title kept' }, 1);
+    await $check`should leave expansions unchanged when an update omits them`
+      .value(titleOnly.expansions)
+      .isArray($)
+      .eq($.length, 2)
+      .eq($[0].gameId, 102)
+      .eq($[1].gameId, 104);
+
+    await $check`should reject an unknown expansion on update`
+      .call(dbSessionUpdate, ctx, added.sessionId, { expansions: [9999] }, 1)
+      .throws($, 'no game with ID 9999 found', HttpError);
+
+    await $check`should reject the main game as an expansion on update`
+      .call(dbSessionUpdate, ctx, added.sessionId, { expansions: [100] }, 1)
+      .throws($, 'the main game cannot also be an expansion', HttpError);
+
+    await $check`should reject duplicate expansions on update`
+      .call(dbSessionUpdate, ctx, added.sessionId, { expansions: [102, 102] }, 1)
+      .throws($, 'duplicate expansion 102', HttpError);
+
+    await $check`should keep existing expansions when an update fails`
+      .value((await storedExpansions(added.sessionId)).map(row => row.expansionId))
+      .isArray($)
+      .eq($.length, 2)
+      .eq($[0], 102)
+      .eq($[1], 104);
+
+    const guestCount = async () => {
+      const lookup = await ctx.env.DB.prepare(`SELECT COUNT(*) AS count FROM GuestUser`).all();
+      return lookup.results[0].count;
+    };
+    const guestsBefore = await guestCount();
+
+    await $check`should reject invalid expansions before writing a new roster guest`
+      .call(dbSessionUpdate, ctx, added.sessionId, {
+        expansions: [9999],
+        roster: [
+          { playerId: details.players[0].playerId },
+          { firstName: 'New', lastName: 'Guest' }
+        ]
+      }, 1)
+      .throws($, 'no game with ID 9999 found', HttpError);
+
+    await $check`should not create a guest when expansion validation fails`
+      .value(await guestCount())
+      .eq($, guestsBefore);
+
+    const cleared = await dbSessionUpdate(ctx, added.sessionId, { expansions: [] }, 1);
+    await $check`should clear all expansions when an update sends an empty list`
+      .value(cleared.expansions)
+      .isArray($)
+      .eq($.length, 0);
+
+    await $check`should remove all expansion rows when cleared`
+      .value((await storedExpansions(added.sessionId)).length)
+      .eq($, 0);
+
+    const closed = await dbSessionUpdate(ctx, added.sessionId, {
+      sessionEnd: '2026-02-01T11:00:00.000Z',
+      expansions: [101]
+    }, 1);
+    await $check`should allow expansion edits on a closed report at the DB layer`
+      .value(closed)
+      .isObject()
+      .eq($.isOpen, false)
+      .eq($.expansions.length, 1)
+      .eq($.expansions[0].gameId, 101);
+
+    const imageCtx = {
+      ...ctx,
+      env: {
+        ...ctx.env,
+        CF_VARIANT_THUMB: 'thumb',
+        CF_IMAGEURL_TEMPLATE: 'https://images.test/{imagePath}/{variant}'
+      }
+    };
+    const collated = await dbSessionInsert(imageCtx, expansionsForAdd([107, 108]));
+    const collatedDetails = await dbSessionDetails(imageCtx, collated.sessionId, 1);
+
+    await $check`should order expansions with the shared name comparison`
+      .value(collated.expansions.map(expansion => expansion.gameId))
+      .isArray($)
+      .eq($[0], 108)
+      .eq($[1], 107);
+
+    await $check`should return the add expansion order from details`
+      .value(collatedDetails.expansions.map(expansion => expansion.gameId))
+      .isArray($)
+      .eq($[0], 108)
+      .eq($[1], 107);
+
+    await $check`should map expansion images and keep add and details identical`
+      .value(JSON.stringify(collatedDetails.expansions))
+      .eq($, JSON.stringify(collated.expansions));
+
+    await $check`should map an expansion image path through the thumbnail variant`
+      .value(collated.expansions[0].imagePath)
+      .eq($, 'https://images.test/luddatumbazo/game/revised-elves.jpg/thumb');
+
+    const collatedList = (await dbSessionList(ctx, { gameIds: [108] }))
+      .find(row => row.id === collated.sessionId);
+    await $check`should order session list expansions with the shared name comparison`
+      .value(collatedList.expansions.map(expansion => expansion.gameId))
+      .isArray($)
+      .eq($[0], 108)
+      .eq($[1], 107);
+
+    const gameList = await dbGameList(imageCtx, 1);
+    await $check`should return all games alphabetically by name`
+      .value(gameList.map(game => game.id))
+      .isArray($)
+      .eq($.length, 9)
+      .eq($[0], 101)
+      .eq($[1], 102)
+      .eq($[2], 105)
+      .eq($[3], 106)
+      .eq($[4], 104)
+      .eq($[5], 103)
+      .eq($[6], 107)
+      .eq($[7], 108)
+      .eq($[8], 100);
+
+    const gameOf = id => gameList.find(game => game.id === id);
+    await $check`should mark games owned by a household of the user`
+      .value([gameOf(100).owned, gameOf(103).owned, gameOf(102).owned, gameOf(108).owned])
+      .isArray($)
+      .eq($[0], true)
+      .eq($[1], true)
+      .eq($[2], false)
+      .eq($[3], false);
+
+    await $check`should scope ownership to the given user`
+      .value((await dbGameList(imageCtx, 2)).filter(game => game.owned === true).map(game => game.id))
+      .isArray($)
+      .eq($.length, 1)
+      .eq($[0], 102);
+
+    await $check`should mark every game unowned without a user`
+      .value((await dbGameList(imageCtx)).some(game => game.owned === true))
+      .eq($, false);
+
+    await $check`should mark games with only expansion links as expansionOnly`
+      .value([gameOf(102).expansionOnly, gameOf(104).expansionOnly, gameOf(106).expansionOnly])
+      .isArray($)
+      .eq($[0], true)
+      .eq($[1], true)
+      .eq($[2], true);
+
+    await $check`should not mark a base game or a both-sides game as expansionOnly`
+      .value([gameOf(100).expansionOnly, gameOf(101).expansionOnly,
+              gameOf(105).expansionOnly, gameOf(108).expansionOnly])
+      .isArray($)
+      .eq($[0], false)
+      .eq($[1], false)
+      .eq($[2], false)
+      .eq($[3], false);
+
+    const expansionGame = await dbGameDetails(ctx, 101);
+    await $check`should report hasSessions when a game was used only as an expansion`
+      .value(expansionGame.hasSessions)
+      .eq($, true);
+
+    const unusedGame = await dbGameDetails(ctx, 103);
+    await $check`should report no sessions for a game that was never used`
+      .value(unusedGame.hasSessions)
+      .eq($, false);
   },
 });
 

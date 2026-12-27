@@ -196,6 +196,33 @@ export default Collection`Session Schema Validation`({
     await $check`should fail if there are no players`
       .value(schemaTest('json', NewSessionReportSchema, { ...validSession, players: { users: [], guests: [] } }, validateZod))
       .isResponseWithStatus($, 400);
+
+    await $check`should default expansions to an empty list`
+      .value(schemaTest('json', NewSessionReportSchema, validSession, validateZod))
+      .isObject()
+      .eq($.expansions.length, 0);
+
+    await $check`should accept integer expansion ids`
+      .value(schemaTest('json', NewSessionReportSchema, { ...validSession, expansions: [2, 3] }, validateZod))
+      .isObject()
+      .eq($.expansions[0], 2)
+      .eq($.expansions[1], 3);
+
+    await $check`should reject a non-integer expansion id`
+      .value(schemaTest('json', NewSessionReportSchema, { ...validSession, expansions: [2.5] }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should reject a non-array expansions value`
+      .value(schemaTest('json', NewSessionReportSchema, { ...validSession, expansions: 2 }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should reject repeated expansion ids`
+      .value(schemaTest('json', NewSessionReportSchema, { ...validSession, expansions: [2, 2] }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should reject the main game as an expansion`
+      .value(schemaTest('json', NewSessionReportSchema, { ...validSession, expansions: [1] }, validateZod))
+      .isResponseWithStatus($, 400);
   },
 
 
@@ -215,6 +242,32 @@ export default Collection`Session Schema Validation`({
 
     await $check`should fail if sessionEnd is not a valid datetime`
       .value(schemaTest('json', UpdateSessionReportSchema, { sessionEnd: 'not-a-date' }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should accept a zero break total in an update`
+      .value(schemaTest('json', UpdateSessionReportSchema, { pausedSeconds: 0 }, validateZod))
+      .isObject()
+      .eq($.pausedSeconds, 0);
+
+    await $check`should accept a positive break total in an update`
+      .value(schemaTest('json', UpdateSessionReportSchema, { pausedSeconds: 600 }, validateZod))
+      .isObject()
+      .eq($.pausedSeconds, 600);
+
+    await $check`should reject a negative break total in an update`
+      .value(schemaTest('json', UpdateSessionReportSchema, { pausedSeconds: -1 }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should reject a fractional break total in an update`
+      .value(schemaTest('json', UpdateSessionReportSchema, { pausedSeconds: 1.5 }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should reject a string break total in an update`
+      .value(schemaTest('json', UpdateSessionReportSchema, { pausedSeconds: '600' }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should reject a null break total in an update`
+      .value(schemaTest('json', UpdateSessionReportSchema, { pausedSeconds: null }, validateZod))
       .isResponseWithStatus($, 400);
 
     await $check`should accept player results by stable player id`
@@ -308,6 +361,34 @@ export default Collection`Session Schema Validation`({
       .value(schemaTest('json', UpdateSessionReportSchema, {
         roster: [{ userId: 2 }, { userId: 2 }]
       }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should accept an expansions list in an update`
+      .value(schemaTest('json', UpdateSessionReportSchema, { expansions: [2, 3] }, validateZod))
+      .isObject()
+      .eq($.expansions[0], 2)
+      .eq($.expansions[1], 3);
+
+    await $check`should keep an empty expansions list in an update`
+      .value(schemaTest('json', UpdateSessionReportSchema, { expansions: [] }, validateZod))
+      .isObject()
+      .eq($.expansions.length, 0);
+
+    await $check`should combine expansions with a roster update`
+      .value(schemaTest('json', UpdateSessionReportSchema, {
+        expansions: [2],
+        roster: [{ playerId: 12 }]
+      }, validateZod))
+      .isObject()
+      .eq($.expansions[0], 2)
+      .eq($.roster.length, 1);
+
+    await $check`should reject a non-integer expansion id in an update`
+      .value(schemaTest('json', UpdateSessionReportSchema, { expansions: [2.5] }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should reject repeated expansion ids in an update`
+      .value(schemaTest('json', UpdateSessionReportSchema, { expansions: [2, 2] }, validateZod))
       .isResponseWithStatus($, 400);
   },
 });

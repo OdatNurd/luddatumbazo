@@ -27,9 +27,20 @@ async function gameDetails(user, game) {
 /* Gather the complete list of all games that are known to the system.
  *
  * The result is a list of short game details, including names, id values and
- * slugs. */
+ * slugs. Each row also carries owned (a household of the current user owns
+ * the game) and expansionOnly (the game has only expansion-side links). */
 async function gameList() {
   return raw.get('/game/list');
+}
+
+
+/******************************************************************************/
+
+
+/* Gather the expansions recorded for a game: the local games that expand it
+ * and the BoardGameGeek-only entries that are not in the local database yet. */
+async function gameExpansions(game) {
+  return raw.get(`/game/data/expansions/list/${game}`);
 }
 
 
@@ -63,6 +74,7 @@ async function gameAdd(game) {
 export const game = {
   details: gameDetails,
   list: gameList,
+  expansions: gameExpansions,
   add: gameAdd,
   assets: {
     list: fileList

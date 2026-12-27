@@ -9,11 +9,12 @@ import { dbGameList } from '#db/game';
 /******************************************************************************/
 
 
-/* Return back a list of all of the metadata items of the given type; this may
- * be an empty list. */
+/* Return back the list of all known games. Each row notes whether the current
+ * user's households own the game and whether it is recorded only as an
+ * expansion. */
 export const $get = routeHandler(
   async (ctx) => {
-    const result = await dbGameList(ctx);
+    const result = await dbGameList(ctx, ctx.get('userId'));
 
     return success(ctx, `found ${result.length} games`, result);
   }

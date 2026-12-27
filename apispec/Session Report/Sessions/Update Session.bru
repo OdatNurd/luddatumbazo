@@ -13,6 +13,8 @@ patch {
 body:json {
   {
     "title": "Play of Azul",
+    "pausedSeconds": 600,
+    "expansions": [2, 3],
     "roster": [
       { "playerId": 481, "score": 59, "isWinner": true, "isStartingPlayer": true },
       { "playerId": 482, "score": 20 },
@@ -36,6 +38,24 @@ docs {
   `sessionEnd: null` still reopens a closed report in the same request. Result
   fields default to score 0, isWinner false and isStartingPlayer false. The
   example must use real player, user and session ids from the target database.
+
+  `expansions` replaces the complete expansion list of the report. Send every
+  expansion that was used; `[]` clears them all, and leaving the field out
+  leaves the current list unchanged. Expansion changes follow the same edit
+  rule as the other fields: the reporter may change them on an open or closed
+  report, and a user player only while the report is open. Repeated IDs, the
+  main game and unknown IDs return 400.
+
+  `pausedSeconds` replaces the completed break total of the report, in whole
+  seconds (zero or more). Send `0` to remove all break time; leave the field
+  out to keep the stored total unchanged. Negative, fractional, string and
+  null values return 400. A live pause (`pausedAt`) is separate: it keeps
+  running and still adds its time on resume or close. When closing a paused
+  report while also sending `pausedSeconds`, the supplied total is the base
+  and the active pause finalized at the new `sessionEnd` is added to it. Break
+  edits follow the same edit rule as the other fields: the reporter may change
+  them on an open or closed report, and a user player only while the report
+  is open.
 }
 
 settings {

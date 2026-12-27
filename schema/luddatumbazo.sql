@@ -378,7 +378,8 @@ CREATE TABLE SessionReportExpansions (
     expansionId INTEGER NOT NULL REFERENCES Game(id),
     expansionName INTEGER NOT NULL REFERENCES GameName(id)
 );
-CREATE INDEX idx_session_expansion_game ON SessionReportExpansions(sessionId, expansionId);
+CREATE UNIQUE INDEX idx_session_expansion_unique ON SessionReportExpansions(sessionId, expansionId);
+CREATE INDEX idx_session_expansion_expansion ON SessionReportExpansions(expansionId, sessionId);
 
 
 --------------------------------------------------------------------------------

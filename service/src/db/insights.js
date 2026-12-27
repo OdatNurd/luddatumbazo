@@ -2,6 +2,7 @@
 
 
 import { getDBResult } from '#db/common';
+import { expansionOnlySQL } from '#db/expansion';
 
 import { imgGetAssetURL } from '#lib/image';
 
@@ -205,34 +206,8 @@ export async function dbPickerSearch(ctx, options = {}) {
   const params = [householdId];
 
   // Pure expansions are not pickable. A game that is both an expansion and a
-  // base game stays eligible. Local and BGG ids are separate EXISTS terms so
-  // each one can use its own index; an OR here falls back to a table scan. The
-  // explicit `> 0` terms match the partial indexes' predicates.
-  where.push(`NOT (
-    (
-      EXISTS (
-        SELECT 1 FROM GameExpansion AS e WHERE e.expansionGameId = g.id
-      )
-      OR EXISTS (
-        SELECT 1 FROM GameExpansion AS e
-         WHERE g.bggId > 0
-           AND e.expansionGameBggId = g.bggId
-           AND e.expansionGameBggId > 0
-      )
-    )
-    AND NOT
-    (
-      EXISTS (
-        SELECT 1 FROM GameExpansion AS b WHERE b.baseGameId = g.id
-      )
-      OR EXISTS (
-        SELECT 1 FROM GameExpansion AS b
-         WHERE g.bggId > 0
-           AND b.baseGameBggId = g.bggId
-           AND b.baseGameBggId > 0
-      )
-    )
-  )`);
+  // base game stays eligible. The condition is shared with dbGameList().
+  where.push(`NOT ${expansionOnlySQL('g')}`);
 
   const players = filter.players ?? {};
   if (players.min !== undefined) {

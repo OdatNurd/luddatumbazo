@@ -10,6 +10,21 @@ get {
   auth: none
 }
 
+docs {
+  The response includes an `expansions` array sorted by name. Each entry has
+  `gameId`, `bggId`, `name`, `slug` and `imagePath`, matching the add and update
+  responses:
+  [
+    {
+      "gameId": 13,
+      "bggId": 1234,
+      "name": "Example Expansion",
+      "slug": "example-expansion",
+      "imagePath": ""
+    }
+  ]
+}
+
 settings {
   encodeUrl: true
 }

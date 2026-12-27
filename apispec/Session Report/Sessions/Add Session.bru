@@ -37,9 +37,16 @@ body:json {
       "isLearning": false,
       "content": "",
       "reportingUser": 1,
-      "expansions": [],
+      "expansions": [2],
       "gameId": 13
     }
+}
+
+docs {
+  `expansions` is an optional list of local game IDs for the expansions used in
+  the session. Any game in the database can be chosen; ownership and
+  GameExpansion links are not required. Repeated IDs, the main game and unknown
+  IDs return 400. Use real game IDs from the target database in this example.
 }
 
 settings {

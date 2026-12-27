@@ -16,6 +16,38 @@ import { bggLookupGame } from '#lib/bgg';
 const makeGame = (gameId, bggId) => ({ gameId, bggId });
 
 
+/******************************************************************************/
+
+
+/* SQL condition that is true when the aliased Game row has only expansion-side
+ * links in GameExpansion, using local IDs or BGG IDs. It is shared by the
+ * Insights picker filter and the game-list expansionOnly flag so both always
+ * follow the same rule. */
+export function expansionOnlySQL(alias = 'g') {
+  return `(
+    (
+      EXISTS (SELECT 1 FROM GameExpansion AS E WHERE E.expansionGameId = ${alias}.id)
+      OR EXISTS (
+        SELECT 1 FROM GameExpansion AS E
+         WHERE ${alias}.bggId > 0
+           AND E.expansionGameBggId = ${alias}.bggId
+           AND E.expansionGameBggId > 0
+      )
+    )
+    AND NOT
+    (
+      EXISTS (SELECT 1 FROM GameExpansion AS B WHERE B.baseGameId = ${alias}.id)
+      OR EXISTS (
+        SELECT 1 FROM GameExpansion AS B
+         WHERE ${alias}.bggId > 0
+           AND B.baseGameBggId = ${alias}.bggId
+           AND B.baseGameBggId > 0
+      )
+    )
+  )`;
+}
+
+
 /* Given a game, determine if it is "complete" or not; a complete game has a
  * known internal gameId value that is not null. */
 const isCompleteGame = game => game.gameId !== null;

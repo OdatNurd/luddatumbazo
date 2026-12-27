@@ -6,7 +6,7 @@ import { BGGLookupError } from '#db/exceptions';
 import { getDBResult, mapIntFieldsToBool } from '#db/common';
 import { cfImagesURLUpload } from '#db/image';
 import { metadataTypeList, dbMetadataUpdate } from '#db/metadata';
-import { dbExpansionUpdate, dbExpansionDetails } from '#db/expansion';
+import { dbExpansionUpdate, dbExpansionDetails, expansionOnlySQL } from '#db/expansion';
 
 import { bggLookupGame } from '#lib/bgg';
 import { imgMapAssetListURLs, imgGetAssetURL  } from '#lib/image';
@@ -204,17 +204,36 @@ export async function dbGameLookup(ctx, gameId, imageType, includeNameId) {
 
 
 /* Get a list of all of the games known to the database, including their slug
- * and the primary name associated with each of them. */
-export async function dbGameList(ctx) {
+ * and the primary name associated with each of them.
+ *
+ * Each row carries two booleans:
+ *   - owned: the given user belongs to a household that owns the game. With no
+ *     user ID, every game has owned false.
+ *   - expansionOnly: the game has only expansion-side links in GameExpansion.
+ *     This uses the same local-ID and BGG-ID detection as dbPickerSearch() in
+ *     insights.js. It is advisory for the add-session warning; no game is
+ *     filtered out or blocked from being saved. */
+export async function dbGameList(ctx, userId = null) {
   // Try to find all games.
   const gameList = await ctx.env.DB.prepare(`
-    SELECT A.id, A.bggId, A.slug, B.name, A.imagePath
+    SELECT A.id, A.bggId, A.slug, B.name, A.imagePath,
+           EXISTS (
+             SELECT 1
+               FROM GameOwners AS GO
+               JOIN UserHousehold AS UH ON UH.householdId = GO.householdId
+              WHERE GO.gameId = A.id AND UH.userId = ?1
+           ) AS owned,
+           ${expansionOnlySQL('A')} AS expansionOnly
       FROM Game as A, GameName as B
      WHERE A.id = B.gameId AND B.isPrimary = 1
      ORDER BY B.name COLLATE NOCASE
-  `).all();
+  `).bind(userId ?? null).all();
 
-  const result = getDBResult('dbGameList', 'find_games', gameList);
+  const result = getDBResult('dbGameList', 'find_games', gameList).map(entry => ({
+    ...entry,
+    owned: entry.owned !== 0,
+    expansionOnly: entry.expansionOnly !== 0
+  }));
   return imgMapAssetListURLs(ctx, result, 'imagePath', 'thumbnail');
 }
 

@@ -445,7 +445,8 @@ Table SessionReportExpansions {
   expansionName INTEGER [not null, ref: > GameName.id]
 
   indexes {
-    (sessionId, expansionId) [name: 'idx_session_expansion_game']
+    (sessionId, expansionId) [name: 'idx_session_expansion_unique', unique]
+    (expansionId, sessionId) [name: 'idx_session_expansion_expansion']
   }
 
   Note: 'Entries in this table are used to associate game expansions used during a play session'

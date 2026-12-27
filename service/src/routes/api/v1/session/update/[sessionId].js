@@ -16,9 +16,10 @@ import { dbSessionDetails, dbSessionUpdate } from '#db/session';
  * existing session record to include the new data.
  *
  * This does not allow wholesale edits; only details such as the end time,
- * textual content, player results and the player roster are allowed to change.
- * Roster changes follow the same permission rule as the other fields: the
- * reporter may always send one, and a user player while the report is open.
+ * textual content, player results, the player roster, the expansion list and
+ * the completed break total are allowed to change. Roster, expansion and break
+ * changes follow the same permission rule as the other fields: the reporter may
+ * always send one, and a user player while the report is open.
  *
  * The request will return data similar to an add/get, but with updated
  * details. */

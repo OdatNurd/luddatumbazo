@@ -10,6 +10,13 @@ get {
   auth: none
 }
 
+docs {
+  Each row includes a compact `expansions` array of `{ "gameId", "name",
+  "slug" }` entries sorted by name, plus `expansionNames` with the
+  comma-separated names for grid search and sort. The `games` filter matches
+  sessions where a game was the main game or an expansion.
+}
+
 settings {
   encodeUrl: true
 }

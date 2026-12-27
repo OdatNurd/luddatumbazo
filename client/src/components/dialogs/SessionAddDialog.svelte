@@ -8,7 +8,9 @@
   import { foldText } from '$lib/text.js';
 
   import Icon from '$components/Icon.svelte';
+  import GameMultiPicker from '$components/GameMultiPicker.svelte';
   import { applyRichTextEditorStyles, loadRichTextEditor } from '$lib/richTextEditor.js';
+  import { buildExpansionOptions, pickableExpansionIds } from '$lib/sessionExpansions.js';
 
   // ---------------------------------------------------------------------------
   // Properties
@@ -58,6 +60,7 @@
     gameId: null,
     gameName: '',
     image: '',
+    expansions: [],
     playType: 'cardboard',
     sessionBegin: DateTime.now().toFormat("yyyy-MM-dd'T'HH:mm"),
     sessionBeginFull: null,
@@ -90,6 +93,10 @@
   // The game combobox element, so that its data source and displayed text can
   // be managed around the form state.
   let gameBox = null;
+
+  // The expansions picker, synced after populate and when the main game
+  // changes so its options and tags match the form.
+  let expansionPicker = null;
 
   // The main tab group defaults to Game Info whenever the dialog is populated.
   // The group is mounted while the dialog is hidden, so its own first-tab
@@ -407,16 +414,90 @@
     gameBox.dataSource = dataSource;
   }
 
+  // Refresh the picker after the form or game list changes; tick lets the new
+  // props reach the child before its options and value are synced.
+  const syncExpansionPicker = async () => {
+    await tick();
+    await expansionPicker?.sync();
+  };
+
+  // Expansions listed for the current main game, as picker options. A token
+  // drops a stale response when the main game changes while a request runs.
+  let expansionOptions = [];
+  let expansionsLoading = false;
+  let expansionToken = 0;
+
+  const loadExpansions = async (keepSelected = false) => {
+    const token = ++expansionToken;
+    const gameId = form.gameId;
+
+    if (gameId === null || gameId === undefined) {
+      expansionOptions = [];
+      expansionsLoading = false;
+      form.expansions = [];
+      return;
+    }
+
+    expansionsLoading = true;
+    expansionOptions = [];
+
+    const optionsFor = records => buildExpansionOptions(records, games, {
+      excludeId: gameId,
+      selected: keepSelected === true ? form.expansions : []
+    });
+
+    try {
+      const details = await api.game.expansions(gameId);
+      if (token !== expansionToken) {
+        return;
+      }
+
+      expansionOptions = optionsFor(details?.expansionGames ?? []);
+
+      // A new main game keeps only the selections that are expansions listed
+      // for it.
+      const allowed = pickableExpansionIds(expansionOptions);
+      form.expansions = form.expansions.filter(id => allowed.includes(String(id)));
+    }
+    catch (error) {
+      if (token === expansionToken) {
+        // Keep saved selections visible in an edit even when the list could
+        // not load, so a save cannot carry hidden expansions.
+        expansionOptions = optionsFor([]);
+        if (keepSelected === false) {
+          form.expansions = [];
+        }
+        warning = error.message ?? 'unable to load the expansions for this game';
+      }
+    }
+    finally {
+      if (token === expansionToken) {
+        expansionsLoading = false;
+      }
+    }
+  };
+
   // A game is picked from the combobox; its value is the game id. The chosen
   // game's box art rides along as the report's thumbnail (a stand in for the
   // arbitrary images a session report may support in the future).
-  const gamePicked = event => {
+  const gamePicked = async event => {
     const value = event.target.value;
     const game = games.find(entry => entry.id === Number(value));
 
     form.gameId = (value === '' || value === null) ? null : Number(value);
     form.gameName = game?.name ?? '';
     form.image = game?.imagePath ?? '';
+
+    // Reload the expansions for the new game; selections that are not
+    // expansions of it are dropped.
+    await loadExpansions();
+    await syncExpansionPicker();
+  };
+
+  // The expansions picker reports selected game ids as strings; the form keeps
+  // strings for the combobox and the save sends numbers.
+  const expansionsPicked = picked => {
+    form.expansions = (Array.isArray(picked) ? picked : []).map(String);
   };
 
   // ---------------------------------------------------------------------------
@@ -606,6 +687,7 @@
     next.gameId = record.gameId ?? null;
     next.gameName = record.name ?? '';
     next.image = record.imagePath ?? '';
+    next.expansions = (record.expansions ?? []).map(expansion => String(expansion.gameId));
     next.playType = record.playType ?? 'cardboard';
     next.sessionBegin = toLocalInput(record.sessionBegin);
     next.sessionBeginFull = DateTime.isDateTime(record.sessionBegin)
@@ -620,6 +702,8 @@
     next.content = record.content ?? '';
     next.pausedAt = record.pausedAt ?? null;
     next.pausedSeconds = Number(record.pausedSeconds ?? 0) || 0;
+    next.breakMinutes = String(Math.round(next.pausedSeconds / 60));
+    next.breakTouched = false;
 
     for (const player of (record.players ?? [])) {
       const isUser = Boolean(player.isUser);
@@ -681,6 +765,11 @@
         gameBox.value = (form.gameId === null) ? '' : String(form.gameId);
         gameBox.inputValue = form.gameName ?? '';
       }
+
+      // Load the expansions listed for the game, then show the saved or
+      // preset selections that are still valid.
+      await loadExpansions(true);
+      await syncExpansionPicker();
 
       // If the editor was opened while the populate request was still in
       // flight, adopt the loaded report's content now. This is deliberately
@@ -771,6 +860,32 @@
     return DateTime.isDateTime(value) ? value.toUTC().toISO() : value;
   };
 
+  // Parse the whole-minute break field. Returns null when the text is blank,
+  // negative, fractional or not a number so validate can reject it.
+  const parseBreakMinutes = value => {
+    const text = String(value ?? '').trim();
+    if (/^\d+$/.test(text) === false) {
+      return null;
+    }
+
+    const minutes = Number(text);
+    return Number.isSafeInteger(minutes) === true ? minutes : null;
+  };
+
+  // Only an edit to the break field marks it touched and moves the stored
+  // seconds preview to the entered minutes. An untouched field keeps the exact
+  // stored seconds even when they are not a whole minute.
+  const breakEdited = event => {
+    const value = event.target.value ?? '';
+    form.breakMinutes = String(value);
+    form.breakTouched = true;
+
+    const minutes = parseBreakMinutes(value);
+    if (minutes !== null) {
+      form.pausedSeconds = minutes * 60;
+    }
+  };
+
   // Validate the form, collecting the begin/end values that a save needs.
   const validate = () => {
     if (form.gameId === null || form.gameId === undefined) {
@@ -792,6 +907,11 @@
       if (DateTime.fromISO(end) < DateTime.fromISO(begin)) {
         return { error: 'The session end must not be before it begins.' };
       }
+    }
+
+    if (editing === true && form.breakTouched === true &&
+        parseBreakMinutes(form.breakMinutes) === null) {
+      return { error: 'Enter the break time as a whole number of minutes, zero or more.' };
     }
 
     if (playerRows.length === 0) {
@@ -896,14 +1016,22 @@
           isLearning: form.isLearning,
           title: form.title,
           content: form.content,
-          roster: buildRoster()
+          roster: buildRoster(),
+          expansions: form.expansions.map(Number)
         };
+
+        // Send the break total only when the user changed it and the report is
+        // not paused; an untouched field keeps the exact stored seconds.
+        if (form.breakTouched === true && sessionIsPaused === false) {
+          update.pausedSeconds = form.pausedSeconds;
+        }
 
         result = await api.session.update(session.sessionId ?? session.id, update);
       }
       else {
         result = await api.session.add({
           gameId: form.gameId,
+          expansions: form.expansions.map(Number),
           playType: form.playType,
           sessionBegin: checked.begin,
           sessionEnd: checked.end,
@@ -947,10 +1075,27 @@
   $: sessionIsOpen = editing === true &&
     (session.isOpen === true || session.sessionEnd === null || session.sessionEnd === undefined);
 
+  // Whether the report has a live pause. The break field is disabled while it
+  // is, so the shown total cannot move while the user types.
+  $: sessionIsPaused = editing === true && session.isPaused === true;
+
   // The player-editing note shown in edit mode. The edit dialog only opens for
   // someone who may edit the report (the reporter on a closed report, or a
   // reporter or user player while it is open), so the pickers stay enabled.
-  const rosterNotice = 'Players can be added or removed.';
+  const rosterNotice = 'Players and expansions can be added or removed.';
+
+  // A game recorded only as an expansion may be a mistaken main-game pick.
+  // The warning is advisory and never blocks saving.
+  $: selectedGame = games.find(game => Number(game.id) === Number(form.gameId)) ?? null;
+  $: expansionOnlyWarning = editing === false && selectedGame?.expansionOnly === true;
+
+  // What the empty expansions picker says while the main game is missing or
+  // its expansion list is loading.
+  $: expansionEmptyText = form.gameId === null
+    ? 'Choose a game first to see its expansions.'
+    : (expansionsLoading === true
+        ? 'Loading expansions…'
+        : 'No expansions are listed for this game.');
 
   // A blank title is filled by the server with "Play of <game name>". Show that
   // default while adding so the result of leaving the field empty is clear; an
@@ -1003,6 +1148,20 @@
           {/if}
         </div>
 
+        <GameMultiPicker bind:this={expansionPicker}
+                         options={expansionOptions}
+                         value={form.expansions}
+                         emptyText={expansionEmptyText}
+                         onchange={expansionsPicked} />
+
+        {#if expansionOnlyWarning}
+          <wa-callout variant="warning">
+            This game is recorded as an expansion of another game. Check that
+            you did not mean to pick the base game; you can still save it as
+            the main game.
+          </wa-callout>
+        {/if}
+
         <wa-select label="Play Type" value={form.playType} disabled={editing}
                    on:input={e => pick(e.target, v => form.playType = v)}
                    on:change={e => pick(e.target, v => form.playType = v)}>
@@ -1022,20 +1181,42 @@
                     on:change={e => type(e.target, v => form.sessionEnd = v)}></wa-input>
         </div>
 
-        <!-- The length of the session, listed under the dates as soon as an
-             end date makes it computable; the line is always reserved so that
-             the rest of the form does not jump around while typing. -->
-        <div class="duration-line">
-          {#if durationPreview.text !== null}
-            <wa-tag variant="brand">Duration: {durationPreview.text}</wa-tag>
+        <!-- The edit-only break field sits beside the duration chips under the
+             dates. The hint is a separate grid item so the chips center on the
+             field itself, not on the field plus its hint text. The field is
+             disabled while a pause is live so the shown total does not move
+             while the user types. The duration line is still reserved in add
+             mode when the input is absent. -->
+        <div class="break-row" class:editing>
+          {#if editing}
+            <wa-input class="break-input" type="number" label="Break (minutes)"
+                      min="0" step="1" value={form.breakMinutes ?? ''}
+                      disabled={sessionIsPaused}
+                      on:input={breakEdited}
+                      on:change={breakEdited}>
+            </wa-input>
           {/if}
-          {#if breakText !== null}
-            <wa-tag variant="neutral">Break: {breakText}</wa-tag>
-          {/if}
-          {#if pausePreview.pausedAtText !== null}
-            <span class="duration-paused">Paused since {pausePreview.pausedAtText}</span>
+
+          <div class="duration-line">
+            {#if durationPreview.text !== null}
+              <wa-tag variant="brand">Duration: {durationPreview.text}</wa-tag>
+            {/if}
+            {#if breakText !== null}
+              <wa-tag variant="neutral">Break: {breakText}</wa-tag>
+            {/if}
+            {#if pausePreview.pausedAtText !== null}
+              <span class="duration-paused">Paused since {pausePreview.pausedAtText}</span>
+            {/if}
+          </div>
+
+          {#if editing}
+            <div class="break-hint">Number of minutes of break taken during the session</div>
           {/if}
         </div>
+
+        {#if editing && sessionIsPaused}
+          <div class="break-note">Resume the session before changing the break time.</div>
+        {/if}
 
         {#if durationPreview.covered}
           <wa-callout variant="warning" class="duration-warning">
@@ -1423,6 +1604,32 @@
     gap: 12px;
   }
 
+  /* The break input and duration chips share a row under the dates. When the
+     input is shown, the hint takes a second grid row under the input so the
+     chips stay centered on the field itself, without the hint's height. */
+  .break-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+  }
+
+  .break-row.editing {
+    display: grid;
+    grid-template-columns: 180px minmax(0, 1fr);
+    align-items: center;
+    gap: 4px 16px;
+  }
+
+  .break-input {
+    width: 180px;
+  }
+
+  .break-row.editing .break-input {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
   /* The duration chip's line is reserved whether or not the chip is there, so
      nothing below it moves while the dates are being filled in. */
   .duration-line {
@@ -1431,6 +1638,47 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 8px;
+    flex: 1 1 auto;
+  }
+
+  .break-row.editing .duration-line {
+    grid-column: 2;
+    grid-row: 1;
+
+    /* The field label sits above the input box; shift the chips down by half
+       the label block (its line height plus its bottom margin) so they center
+       on the text field itself, not on the field and label together. */
+    transform: translateY(calc((var(--wa-form-control-label-line-height) + 0.5) * 0.5em));
+  }
+
+  .break-hint {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    color: var(--wa-color-text-quiet);
+    font-size: var(--wa-font-size-s);
+  }
+
+  /* On narrow screens the chips move under the field and hint, where they get
+     the full row width. */
+  @media (max-width: 600px) {
+    .break-row.editing {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .break-row.editing .duration-line {
+      grid-column: 1;
+      grid-row: 2;
+      transform: none;
+    }
+
+    .break-row.editing .break-hint {
+      grid-row: 3;
+    }
+  }
+
+  .break-note {
+    color: var(--wa-color-text-quiet);
+    font-size: var(--wa-font-size-s);
   }
 
   .duration-paused {

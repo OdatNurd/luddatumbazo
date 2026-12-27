@@ -113,7 +113,9 @@ async function sessionDetails (sessionId) {
 
 
 /* Add a new session report. The reporter is taken from the authenticated
- * request on the service side, so it is not part of the payload. */
+ * request on the service side, so it is not part of the payload. The optional
+ * expansions field is a list of local game IDs; the response returns the same
+ * sorted expansion shape as details. */
 async function sessionAdd(report) {
   return raw.put('/session/add', report);
 }
@@ -123,7 +125,10 @@ async function sessionAdd(report) {
 
 
 /* Update the editable parts of an existing session report. A null sessionEnd
- * reopens the session; an omitted sessionEnd leaves it unchanged. */
+ * reopens the session; an omitted sessionEnd leaves it unchanged. A supplied
+ * expansions list replaces the current list; an empty list clears it. A
+ * supplied pausedSeconds replaces the completed break total in whole seconds;
+ * omit it to keep the stored total. */
 async function sessionUpdate(sessionId, update) {
   return raw.patch(`/session/update/${sessionId}`, update);
 }

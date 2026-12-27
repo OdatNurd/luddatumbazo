@@ -138,12 +138,23 @@ export function image(imagePath, row) {
 }
 
 
-/* A row of things, laid out horizontally with small gaps. */
+/* A comma-separated row of inline things. It wraps up to two lines and then
+ * ends in an ellipsis so it stays inside a fixed-height data grid row; the
+ * caller can set a title attribute for the full text on hover. */
 export function group(...children) {
-  return element('span', {
+  const node = element('span', {
     class: 'cell-group',
-    style: 'display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;'
-  }, children);
+    style: 'display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;line-height:1.3;'
+  });
+
+  children.forEach((child, index) => {
+    if (index > 0) {
+      node.append(', ');
+    }
+    node.append(child);
+  });
+
+  return node;
 }
 
 

@@ -10,6 +10,14 @@ get {
   auth: none
 }
 
+docs {
+  Returns all known games alphabetically by name. Each row includes `owned`,
+  true when a household of the current user owns the game, and `expansionOnly`,
+  true when the game has only expansion-side links in GameExpansion. Both flags
+  are booleans and neither filters the list. Row shape:
+  { "id": 13, "bggId": 1234, "slug": "azul", "name": "Azul", "imagePath": "", "owned": true, "expansionOnly": false }
+}
+
 settings {
   encodeUrl: true
 }

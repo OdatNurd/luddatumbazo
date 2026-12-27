@@ -138,12 +138,11 @@ export const SessionListParamSchema = z.object({
 /* New session reports that are added to the system require that their data
  * conform to the following schema, or the request will fail. */
 export const NewSessionReportSchema = z.object({
-  // The game that the session is tracking, and an optional list of gameId
-  // values for any game expansions used during the session.
+  // The game that the session is tracking, and the local game IDs of any
+  // expansions used during the session. Expansions are optional; each entry
+  // must be a different database game and cannot be the main game.
   gameId: z.number(),
-  expansions: z.array(
-    z.number().optional(),
-  ).default([]),
+  expansions: z.array(z.number().int()).default([]),
 
   // The type of game that is being played; there are a specific set of values
   // to choose from.
@@ -201,6 +200,29 @@ export const NewSessionReportSchema = z.object({
       }).optional()
     )
   }).refine(val => val.users.length + val.guests.length !== 0),
+}).superRefine((value, ctx) => {
+  const seen = new Set();
+
+  for (const expansionId of value.expansions) {
+    if (seen.has(expansionId) === true) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `duplicate expansion ${expansionId}`,
+        path: ['expansions']
+      });
+      return;
+    }
+
+    seen.add(expansionId);
+  }
+
+  if (value.expansions.includes(value.gameId) === true) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'the main game cannot also be an expansion',
+      path: ['expansions']
+    });
+  }
 });
 
 
@@ -289,10 +311,23 @@ const RosterSchema = z.array(RosterEntrySchema).min(1).superRefine((entries, ctx
  * `players` changes results on existing player rows only. `roster` replaces
  * the complete player list and follows the same edit rule as the other fields:
  * the reporter may send it on any report, and a user player while the report
- * is open. The two fields cannot be combined. */
+ * is open. The two fields cannot be combined.
+ *
+ * `expansions` replaces the complete expansion list. An empty list clears the
+ * expansions; leaving the field out leaves the current list alone.
+ *
+ * `pausedSeconds` replaces the completed break total in whole seconds; zero
+ * removes all break time and omitting the field leaves the stored total alone.
+ * An active pause (pausedAt) is separate and is still added on resume or
+ * close. */
 export const UpdateSessionReportSchema = z.object({
   // The session end time can be updated, or moved back into an open state.
   sessionEnd: z.string().datetime().nullable().optional(),
+
+  // The completed break total in whole seconds; zero removes the break total.
+  // An active pause is stored separately and still adds to this on resume or
+  // close.
+  pausedSeconds: z.number().int().min(0).optional(),
 
   // Games marked as learning games are excluded from some statistics, such as
   // average game length or for the purposes of calculating aggregate scores,
@@ -320,6 +355,29 @@ export const UpdateSessionReportSchema = z.object({
   // row; entries with a userId or a guest name are inserted; any current row
   // that is not listed is deleted.
   roster: RosterSchema.optional(),
+
+  // The complete list of local game IDs for the expansions used in the
+  // session. Sending the field replaces the current list.
+  expansions: z.array(z.number().int()).optional(),
+}).superRefine((value, ctx) => {
+  if (value.expansions === undefined) {
+    return;
+  }
+
+  const seen = new Set();
+
+  for (const expansionId of value.expansions) {
+    if (seen.has(expansionId) === true) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `duplicate expansion ${expansionId}`,
+        path: ['expansions']
+      });
+      return;
+    }
+
+    seen.add(expansionId);
+  }
 }).refine(value =>
   value.players === undefined || value.roster === undefined, {
     message: 'players and roster cannot be combined in one update',

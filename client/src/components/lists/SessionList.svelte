@@ -47,6 +47,11 @@
   // the generic open-only message.
   export let emptyMessage = undefined;
 
+  // The game shown on an inline game-page list. When a row in that list used
+  // this game as an expansion, the Game column appears so the row still shows
+  // its main game. Undefined keeps the column hidden unless showGames is true.
+  export let currentGameId = undefined;
+
   // Remember whether the in-progress section is folded. It defaults open, and
   // the choice follows the user across list refreshes and visits.
   const OPEN_PANEL_KEY = 'luddatumbazo:sessions-open-panel-open';
@@ -173,20 +178,61 @@
     formatter: (value, row) => cells.link(game(row.slug), value)
   };
 
+  // The expansion names shown on the full sessions page. The grid searches and
+  // sorts on expansionNames, while the cell links each name to its game page.
+  const expansionsColumn = {
+    id: 'expansions',
+    field: 'expansionNames',
+    label: 'Expansions',
+    width: 220,
+    sortFn: 'alphanumeric',
+    formatter: (value, row) => {
+      const expansions = row.expansions ?? [];
+      if (expansions.length === 0) {
+        return '';
+      }
+
+      const node = cells.group(...expansions.map(expansion =>
+        cells.link(game(expansion.slug), expansion.name)
+      ));
+      node.setAttribute('title', value);
+      return node;
+    }
+  };
+
+  // gridColumns is computed outside the LoadZone, so loadRows carries whether
+  // any row belongs to another main game.
+  let hasOtherGame = false;
+
   // Assemble the actual column list based on whether game links should show.
   // The status column is reserved for the sessions page; game detail lists do
-  // not gain it as part of this phase.
+  // not gain it as part of this phase. The Expansions column belongs to the
+  // full sessions grid, while the Game column also appears on an inline game
+  // list when the page's game was used as an expansion.
   $: showSessionStatus = showOpenPanel === true || status !== 'all';
   $: gridColumns = [
     ...columns,
     ...(showSessionStatus === true ? [statusColumn] : []),
-    ...(showGames === true ? [gameColumn] : [])
+    ...(showGames === true ? [gameColumn, expansionsColumn] : []),
+    ...(showGames === false && hasOtherGame === true ? [gameColumn] : [])
   ];
 
   // The load zone watches a stored promise so a failed request can be retried
   // in place; a template call to loader() would leave Retry nothing to rerun.
   let reloadTick = 0;
-  const loadRows = async () => loader();
+  const loadRows = async () => {
+    const rows = await loader();
+
+    if (currentGameId === undefined || currentGameId === null) {
+      hasOtherGame = false;
+    }
+    else {
+      const currentId = Number(currentGameId);
+      hasOtherGame = rows.some(row => Number(row.gameId) !== currentId);
+    }
+
+    return rows;
+  };
 
   $: source = loadRows(reloadTick);
   const reload = () => reloadTick += 1;

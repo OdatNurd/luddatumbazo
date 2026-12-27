@@ -36,6 +36,29 @@ const sqlPauseSeconds = (endExpr, pauseExpr) => `MAX(0,
 )`;
 
 
+// Case-insensitive name order shared by every expansion response and by the
+// picker. One rule keeps add, update, details and list in agreement even when
+// names contain punctuation or non-ASCII letters.
+const expansionNameCompare = (left, right) =>
+  left.name.localeCompare(right.name, undefined, { sensitivity: 'base' }) ||
+  Number(left.gameId) - Number(right.gameId);
+
+
+// Convert expansion records from either dbGameLookup or dbSessionDetails into
+// the response shape shared by add, update and details.
+function shapeSessionExpansions(expansions) {
+  return expansions
+    .map(expansion => ({
+      gameId: expansion.gameId ?? expansion.id,
+      bggId: expansion.bggId,
+      name: expansion.name,
+      slug: expansion.slug,
+      imagePath: expansion.imagePath
+    }))
+    .sort(expansionNameCompare);
+}
+
+
 /******************************************************************************/
 
 
@@ -90,6 +113,52 @@ async function validateSessionUsers(ctx, sessionData) {
 /******************************************************************************/
 
 
+/* Validate a complete expansion list for a session and load the game rows.
+ *
+ * Expansions are local game IDs and can be any game, with no ownership or
+ * GameExpansion link required. Repeated IDs, the main game used as an
+ * expansion, and unknown IDs are client errors with status 400. The returned
+ * records include the primary nameId needed to insert or update rows. */
+async function resolveSessionExpansions(ctx, baseGameId, expansionIds) {
+  if (Array.isArray(expansionIds) === false) {
+    throw new HttpError('expansions must be an array of game IDs', 400);
+  }
+
+  const seen = new Set();
+  for (const expansionId of expansionIds) {
+    if (Number.isInteger(expansionId) === false) {
+      throw new HttpError('expansions must be an array of game IDs', 400);
+    }
+
+    if (seen.has(expansionId) === true) {
+      throw new HttpError(`duplicate expansion ${expansionId}`, 400);
+    }
+
+    seen.add(expansionId);
+  }
+
+  if (seen.has(Number(baseGameId)) === true) {
+    throw new HttpError('the main game cannot also be an expansion', 400);
+  }
+
+  if (expansionIds.length === 0) {
+    return [];
+  }
+
+  const expansions = await dbGameLookup(ctx, expansionIds, 'thumbnail', true);
+  if (expansions.length !== expansionIds.length) {
+    const found = new Set(expansions.map(expansion => Number(expansion.id)));
+    const missing = expansionIds.find(id => found.has(Number(id)) === false);
+    throw new HttpError(`no game with ID ${missing} found`, 400);
+  }
+
+  return expansions;
+}
+
+
+/******************************************************************************/
+
+
 /* Given a validated session data object, verify that all of the games that
  * are mentioned (both the main game as well as all of the expansions, if
  * any) are valid.
@@ -106,13 +175,10 @@ async function validateGameData(ctx, sessionData) {
     throw new BGGLookupError(`no game with ID ${sessionData.gameId} found`, 400);
   }
 
-  // Do the same for all expansions that are mentioned in the expansions list.
-  // Once done, if the two lists don't have the same length, something must be
-  // missing.
-  const expansions = await dbGameLookup(ctx, sessionData.expansions, 'thumbnail', true);
-  if (expansions.length !== sessionData.expansions.length) {
-    throw new BGGLookupError(`not all expansions provided exist`, 400);
-  }
+  // Validate and load the expansions with the same rules used by updates.
+  const expansions = await resolveSessionExpansions(
+    ctx, gameData.id, sessionData.expansions ?? []
+  );
 
   // All look-ups have succeeded, so insert the found game information into the
   // session data.
@@ -198,10 +264,12 @@ function reshapeSessionInput(sessionId, sessionData) {
   // Store the sessionId we were given
   sessionData.sessionId = sessionId;
 
-  // The main session data and the expansions all have a nameId in them that
-  // should not be there.
+  // The main session data has a nameId in it that should not be there.
   delete sessionData.nameId;
-  sessionData.expansions.forEach(expansion => delete expansion.nameId);
+
+  // Expansions are returned in the same shape and order as details:
+  // { gameId, bggId, name, slug, imagePath }, sorted by name.
+  sessionData.expansions = shapeSessionExpansions(sessionData.expansions ?? []);
 
   // The list of players in the input is separated out by guests and users to
   // make the insert easier, but the lookup should always have a single array
@@ -785,10 +853,56 @@ export async function dbSessionUpdate(ctx, sessionId, updateData, actorId) {
     throw new HttpError('players and roster cannot be combined in one update', 400);
   }
 
+  // Validate the optional break total; the route schema checks HTTP requests
+  // and this keeps direct callers from storing a negative or fractional value.
+  if (updateData.pausedSeconds !== undefined) {
+    const pausedSeconds = updateData.pausedSeconds;
+    if (Number.isInteger(pausedSeconds) === false || pausedSeconds < 0) {
+      throw new HttpError('pausedSeconds must be a non-negative integer', 400);
+    }
+  }
+
+  // A supplied break total replaces the completed total; null means the field
+  // was omitted and the stored total stays as it is.
+  const pausedOverride = updateData.pausedSeconds === undefined
+    ? null
+    : updateData.pausedSeconds;
+
   // Validate the incoming update data, and use it to update looked up session
   // data in order to come up with the final version that we use to update the
   // database.
   const newSessionData = prepareSessionUpdate(sessionData, updateData);
+
+  // Plan expansion changes before roster planning, because roster resolution
+  // can insert new guest rows. A bad expansion list must fail before any
+  // database write happens. Rows that stay are not touched, so their ids remain
+  // stable; an omitted field leaves the current expansions alone.
+  const expansionStatements = [];
+  if (updateData.expansions !== undefined) {
+    const desired = await resolveSessionExpansions(
+      ctx, newSessionData.gameId, updateData.expansions
+    );
+    const currentIds = newSessionData.expansions.map(expansion => Number(expansion.gameId));
+    const currentSet = new Set(currentIds);
+    const desiredSet = new Set(desired.map(expansion => Number(expansion.id)));
+    const removedIds = currentIds.filter(id => desiredSet.has(id) === false);
+    const added = desired.filter(expansion => currentSet.has(Number(expansion.id)) === false);
+
+    if (removedIds.length > 0) {
+      expansionStatements.push(ctx.env.DB.prepare(`
+        DELETE FROM SessionReportExpansions
+         WHERE sessionId = ?1
+           AND expansionId IN (SELECT value FROM json_each(?2))
+      `).bind(newSessionData.sessionId, JSON.stringify(removedIds)));
+    }
+
+    for (const expansion of added) {
+      expansionStatements.push(ctx.env.DB.prepare(`
+        INSERT INTO SessionReportExpansions (sessionId, expansionId, expansionName)
+             VALUES (?1, ?2, ?3)
+      `).bind(newSessionData.sessionId, expansion.id, expansion.nameId));
+    }
+  }
 
   // Build only the player statements that this update asked for. A title only
   // save leaves player rows alone, and a roster save must not update rows that
@@ -823,6 +937,11 @@ export async function dbSessionUpdate(ctx, sessionId, updateData, actorId) {
   // row values):
   // - a closed session never carries an active pause; closing while paused
   //   finalizes the active pause at the chosen end time and clears pausedAt;
+  //   a supplied pausedSeconds replaces the completed total and the finalized
+  //   active pause is still added on top of it;
+  // - a supplied pausedSeconds without a closing active pause replaces the
+  //   completed total, including 0 to remove all break time; when the field is
+  //   omitted (?4 IS NULL) the stored total stays as it is;
   // - reopening a closed session clears pausedAt but keeps the accumulated
   //   pausedSeconds (pausedAt is already null by invariant);
   // - an edit that leaves an already-open session open keeps an active pause,
@@ -840,12 +959,15 @@ export async function dbSessionUpdate(ctx, sessionId, updateData, actorId) {
              END,
              pausedSeconds = CASE
                WHEN sessionEnd IS NULL AND ?3 IS NOT NULL AND pausedAt IS NOT NULL
-                 THEN COALESCE(pausedSeconds, 0) + ${sqlPauseSeconds('?3', 'pausedAt')}
+                 THEN COALESCE(?4, COALESCE(pausedSeconds, 0))
+                      + ${sqlPauseSeconds('?3', 'pausedAt')}
+               WHEN ?4 IS NOT NULL
+                 THEN ?4
                ELSE pausedSeconds
              END
        WHERE id = ?1
     `).bind(newSessionData.sessionId, int(newSessionData.isLearning),
-            newSessionData.sessionEnd),
+            newSessionData.sessionEnd, pausedOverride),
 
     ctx.env.DB.prepare(`
       UPDATE SessionReportDetails
@@ -853,7 +975,8 @@ export async function dbSessionUpdate(ctx, sessionId, updateData, actorId) {
        WHERE sessionId = ?1
     `).bind(newSessionData.sessionId, newSessionData.title, newSessionData.content),
 
-    ...playerStatements
+    ...playerStatements,
+    ...expansionStatements
   ]);
   getDBResult('dbSessionUpdate', 'do_update', update);
 
@@ -965,8 +1088,8 @@ export async function dbSessionStatus(ctx, userId) {
  * expansions used in a session.
  *
  * The objects returned by this contain the base information from the main
- * session table plus a compact player summary; they do not include expansions
- * or results.
+ * session table plus compact player and expansion summaries; they do not
+ * include player results or full expansion details.
  *
  * Each session will contain information on the game to which it applies. */
 export async function dbSessionList(ctx, options = {}, legacyReverse = false) {
@@ -1185,18 +1308,58 @@ export async function dbSessionList(ctx, options = {}, legacyReverse = false) {
     }
   }
 
+  // Gather the expansions for all returned sessions in one query. The shared
+  // name order below keeps the compact array and searchable names string in
+  // agreement with the other expansion responses.
+  const expansionRows = new Map();
+  if (result.length > 0) {
+    const expansionLookup = await ctx.env.DB.prepare(`
+      SELECT A.sessionId,
+             A.expansionId AS gameId,
+             B.name AS name,
+             C.slug AS slug
+        FROM SessionReportExpansions AS A
+        JOIN GameName AS B ON B.id = A.expansionName AND B.gameId = A.expansionId
+        JOIN Game AS C ON C.id = A.expansionId
+       WHERE A.sessionId IN (SELECT value FROM json_each(?1))
+    `).bind(JSON.stringify(result.map(session => session.id))).all();
+
+    for (const expansion of getDBResult('dbSessionList', 'find_expansions', expansionLookup)) {
+      const entries = expansionRows.get(expansion.sessionId) ?? [];
+      entries.push({
+        gameId: expansion.gameId,
+        name: expansion.name,
+        slug: expansion.slug
+      });
+      expansionRows.set(expansion.sessionId, entries);
+    }
+
+    // Apply the shared name order instead of relying on the SQLite collation.
+    for (const entries of expansionRows.values()) {
+      entries.sort(expansionNameCompare);
+    }
+  }
+
   // In each resulting object, convert all of the boolean fields to proper
   // booleans for the return, make sure that the image URL is properly mapped
   // so that the page can view the image, and attach the compact player list.
   return result.map(session => {
     session.imagePath = imgGetAssetURL(ctx, session.imagePath, 'thumbnail');
     session.players = playerRows.get(session.id) ?? [];
+    session.expansions = expansionRows.get(session.id) ?? [];
 
     // The compact roster is also exposed as a searchable text field so every
     // session list (including the inline game-page one) can find people without
     // knowing about the players array shape.
     session.playerNames = session.players
       .map(player => player.name)
+      .filter(name => name !== null && name !== undefined && name !== '')
+      .join(', ');
+
+    // The compact expansion list is exposed as searchable text the same way so
+    // the grid can find and sort sessions by expansion name.
+    session.expansionNames = session.expansions
+      .map(expansion => expansion.name)
       .filter(name => name !== null && name !== undefined && name !== '')
       .join(', ');
 
@@ -1290,7 +1453,9 @@ export async function dbSessionDetails(ctx, sessionId, actorId) {
 
   // Map the found expansions and players in; for expansions we need to get the
   // thumbnail for the expansion that was used.
-  sessionData.expansions = imgMapAssetListURLs(ctx, expansions, 'imagePath', 'thumbnail');
+  sessionData.expansions = shapeSessionExpansions(
+    imgMapAssetListURLs(ctx, expansions, 'imagePath', 'thumbnail')
+  );
   sessionData.players = players;
 
   // Report the open state, whether an active pause is running, and whether the

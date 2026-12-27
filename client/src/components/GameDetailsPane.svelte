@@ -572,7 +572,8 @@
         <wa-tab-panel name="sessions">
           <Panel title="Sessions" flush>
             {#key sessionVersion}
-              <SessionList loader={loadSessionData} pageSize={5} showGames={false} />
+              <SessionList loader={loadSessionData} pageSize={5} showGames={false}
+                           currentGameId={gameData.id} />
             {/key}
           </Panel>
         </wa-tab-panel>
