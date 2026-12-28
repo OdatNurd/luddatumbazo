@@ -1,0 +1,22 @@
+meta {
+  name: Update Asset
+  type: http
+  seq: 5
+}
+
+patch {
+  url: {{luddatumbazo}}/api/v1/asset
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "key": "files/game/ark-nova/Arche_Nova_Rules_EN_Low_2022_01.pdf",
+    "description": "Game Rules"
+  }
+}
+
+settings {
+  encodeUrl: true
+}

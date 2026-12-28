@@ -22,6 +22,7 @@ initializeRequestChecks();
 export const config = {
   files: [
     "test/auth/oidc.test.js",
+    "test/db/asset.test.js",
     "test/db/session.test.js",
     "test/db/insights.test.js",
     "test/db/picker.test.js",

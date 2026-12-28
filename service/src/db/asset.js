@@ -80,6 +80,31 @@ export async function dGameAssetList(ctx, gameId) {
 /******************************************************************************/
 
 
+/* Update the description shown for the asset with the given bucket key. The key
+ * is unique, so no other information is required to find the record. The stored
+ * file and its upload timestamps are not touched.
+ *
+ * The updated record is returned, or null when no asset has that key. */
+export async function dbAssetUpdateDescription(ctx, key, description) {
+  const result = await ctx.env.DB.batch([
+    ctx.env.DB.prepare(`
+      UPDATE GameAssets
+         SET description = ?
+       WHERE bucketKey = ?
+    `).bind(description, key),
+    ctx.env.DB.prepare(`
+      SELECT * FROM GameAssets WHERE bucketKey = ?
+    `).bind(key)
+  ]);
+
+  const [, rows] = getDBResult('dbAssetUpdateDescription', 'update_asset', result);
+  return rows[0] ?? null;
+}
+
+
+/******************************************************************************/
+
+
 /* Try to delete from the list of assets the item with the provided key; since
  * the key is unique, no other information is required in order to find the
  * record.

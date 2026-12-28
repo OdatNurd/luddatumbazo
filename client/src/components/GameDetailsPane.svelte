@@ -61,6 +61,10 @@
   // confirm that they want to remove items from their wishlist or collection.
   let confirmModal = null;
 
+  // The file list in the Files tab; its upload dialog is opened from the panel
+  // header so the button stays available while the list loads.
+  let filesPane = null;
+
   // Parameters used to confirm the removal of a game from a collection.
   const confirmCollectionRemoval = {
       title: "Are you Sure?",
@@ -547,7 +551,16 @@
 
         <wa-tab-panel name="files">
           <Panel title="Files" flush>
-            <FileList loader={loadFileData} gameName={gameData.primaryName} />
+            <svelte:fragment slot="actions">
+              <!-- wa-button wraps a real <button>; the a11y warnings are false positives. -->
+              <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+              <wa-button variant="brand" appearance="filled" size="s"
+                         on:click={() => filesPane?.openUpload()}>
+                <Icon name="upload" padRight="4px" />Upload File
+              </wa-button>
+            </svelte:fragment>
+            <FileList bind:this={filesPane} loader={loadFileData}
+                      game={gameData.slug} gameName={gameData.primaryName} />
           </Panel>
         </wa-tab-panel>
 

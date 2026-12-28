@@ -4,7 +4,8 @@ import { validateZod } from '#legacyvalidator';
 
 import {
   AssetUploadSchema,
-  AssetDeleteSchema
+  AssetDeleteSchema,
+  AssetUpdateSchema
 } from "#schema/asset";
 
 
@@ -45,6 +46,30 @@ export default Collection`Asset Schema Validation`({
 
     await $check`should fail if key is not a string`
       .value(schemaTest('json', AssetDeleteSchema, { key: 123 }, validateZod))
+      .isResponseWithStatus($, 400);
+  },
+
+
+  /****************************************************************************/
+
+
+  "AssetUpdateSchema": async ({ runScope: ctx }) => {
+    await $check`should succeed with a key and description and trim the text`
+      .value(schemaTest('json', AssetUpdateSchema, { key: 'some/key', description: '  Revised Rules  ' }, validateZod))
+      .isObject()
+      .eq($.key, 'some/key')
+      .eq($.description, 'Revised Rules');
+
+    await $check`should fail if key is missing`
+      .value(schemaTest('json', AssetUpdateSchema, { description: 'test' }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should fail if description is missing`
+      .value(schemaTest('json', AssetUpdateSchema, { key: 'some/key' }, validateZod))
+      .isResponseWithStatus($, 400);
+
+    await $check`should fail if description is blank`
+      .value(schemaTest('json', AssetUpdateSchema, { key: 'some/key', description: '   ' }, validateZod))
       .isResponseWithStatus($, 400);
   },
 });

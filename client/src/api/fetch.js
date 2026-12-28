@@ -40,6 +40,49 @@ const baseOptions = (() => {
 /******************************************************************************/
 
 
+/* Convert an API response into the data that it carries.
+ *
+ * If the server does not know who we are, the session has lapsed (or we were
+ * never logged in at all); boot the browser back into the login flow and
+ * remember where we were so the user can be returned to the same page after
+ * authenticating again. Any other error is raised with the API's message when
+ * one is present. */
+function apiResult(status, statusText, body) {
+  if (status === 401) {
+    const returnTo = encodeURIComponent(window.location.hash);
+    window.location.assign(`/login?returnTo=${returnTo}`);
+    throw new Error('the session has expired; redirecting to the login page');
+  }
+
+  let result = null;
+  try {
+    result = JSON.parse(body);
+  }
+  catch (error) {
+    result = null;
+  }
+
+  // If the response is not valid, throw an error. This occurs when the error is
+  // not strictly network related.
+  if (status < 200 || status >= 300) {
+    // If the response body has a message, that tells us what went wrong, so
+    // use that in the exception.
+    throw new Error(result?.message ?? `${status}: ${statusText}`);
+  }
+
+  // The ultimate result of this should be the data portion of the payload; if
+  // it is not present, raise an error.
+  if (result === null || result.data === undefined) {
+    throw new Error('the returned data was not properly formatted');
+  }
+
+  return result.data;
+}
+
+
+/******************************************************************************/
+
+
 /* This function will make a request to the underlying API at the endpoint
  * given, using the desired method. If provided, a body will be given in the
  * request.
@@ -109,41 +152,54 @@ async function api_call(method, endpoint, body, options) {
   // this will throw right away. Otherwise, grab the data in the body.
   const response = await fetch(`${API}${endpoint}`, options);
 
-  // If the server does not know who we are, then the session has lapsed (or we
-  // were never logged in at all). Boot the browser back into the login flow,
-  // remembering where we were so that the user can be put back on the same
-  // page once they have authenticated again.
-  if (response.status === 401) {
-    const returnTo = encodeURIComponent(window.location.hash);
-    window.location.assign(`/login?returnTo=${returnTo}`);
+  // Read the response body and convert it into the returned data, handling
+  // authentication failures and API errors through the same helper as upload.
+  return apiResult(response.status, response.statusText, await response.text());
+}
 
-    // Unwind whatever was in flight; the page is navigating away.
-    throw new Error('the session has expired; redirecting to the login page');
-  }
 
-  const result = await response.json();
+/******************************************************************************/
 
-  // If the response is not valid, throw an error. This occurs when the error is
-  // not strictly network related.
-  if (response.ok === false) {
-    // If the response body has a message, that tells us what went wrong, so
-    // use that in the exception
-    if (result.message !== undefined) {
-      throw new Error(result.message);
+
+/* Send a multipart form body and report upload progress.
+ *
+ * The fetch API only reports download progress, so uploads use an
+ * XMLHttpRequest to observe the upload stream. onProgress receives
+ *   { loaded, total }.
+ *
+ * total is null when the browser cannot measure the body. Like api_call(), the
+ * resolved value is the data field of the JSON reply and a 401 redirects to the
+ * login flow. */
+export function upload(endpoint, form, { onProgress } = {}) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+
+    xhr.open('POST', `${API}${endpoint}`);
+    xhr.withCredentials = (baseOptions.credentials === 'include');
+
+    if (onProgress !== undefined) {
+      xhr.upload.onprogress = event => {
+        onProgress({
+          loaded: event.loaded,
+          total: event.lengthComputable ? event.total : null
+        });
+      };
     }
 
-    // No message, so just generate a generic error.
-    throw new Error(`${response.status}: ${response.statusText}`);
-  }
+    xhr.onerror = () => reject(new Error('network error while uploading the file'));
+    xhr.onabort = () => reject(new Error('the upload was cancelled'));
 
-  // The ultimate result of this should be the data portion of the payload; if
-  // it is not present, raise an error.
-  if (result.data === undefined) {
-    throw new Error('the returned data was not properly formatted');
-  }
+    xhr.onload = () => {
+      try {
+        resolve(apiResult(xhr.status, xhr.statusText, xhr.responseText));
+      }
+      catch (error) {
+        reject(error);
+      }
+    };
 
-  // Return back the body.
-  return result.data;
+    xhr.send(form);
+  });
 }
 
 

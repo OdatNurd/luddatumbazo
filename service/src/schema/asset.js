@@ -30,5 +30,16 @@ export const AssetDeleteSchema = z.object({
 });
 
 
+/******************************************************************************/
+
+
+/* When updating asset details, the body identifies the asset by its unique
+ * bucket key and provides the new description text shown for it in the UI. */
+export const AssetUpdateSchema = z.object({
+  key: z.string(),
+  description: z.string().trim().min(1)
+});
+
+
 
 /******************************************************************************/

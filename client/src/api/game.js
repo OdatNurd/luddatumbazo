@@ -1,7 +1,7 @@
 /******************************************************************************/
 
 
-import { raw } from './fetch.js';
+import { raw, upload } from './fetch.js';
 
 
 /******************************************************************************/
@@ -57,6 +57,42 @@ async function fileList(game) {
 /******************************************************************************/
 
 
+/* Upload a file and attach it to the game whose slug or ID is provided.
+ *
+ * The asset API takes one file per request. onProgress is called as the browser
+ * sends the multipart body with { loaded, total } byte counts. */
+async function fileUpload(game, file, { description = '', onProgress = undefined } = {}) {
+  const form = new FormData();
+  form.append('file', file);
+  form.append('description', description);
+
+  return upload(`/asset/game/${encodeURIComponent(game)}/upload`, form, { onProgress });
+}
+
+
+/******************************************************************************/
+
+
+/* Change the description shown for a file asset without uploading the file
+ * again; the asset is identified by its bucket key. */
+async function fileUpdate(key, description) {
+  return raw.patch('/asset', { key, description });
+}
+
+
+/******************************************************************************/
+
+
+/* Delete the game asset with the given bucket key from the database and the
+ * file bucket. */
+async function fileDelete(key) {
+  return raw.delete('/asset', { key });
+}
+
+
+/******************************************************************************/
+
+
 /* Add a new game to the database from the data gathered by the game dialog.
  * The back end builds the slug from the primary name, stores the names and
  * metadata, and ingests the image URL into Cloudflare Images when that is
@@ -77,7 +113,10 @@ export const game = {
   expansions: gameExpansions,
   add: gameAdd,
   assets: {
-    list: fileList
+    list: fileList,
+    upload: fileUpload,
+    update: fileUpdate,
+    remove: fileDelete
   }
 }
 
